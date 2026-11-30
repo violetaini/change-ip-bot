@@ -148,6 +148,8 @@ class TestBoilNetworkUtils(unittest.TestCase):
         # Check headers
         called_headers = mock_post.call_args[1]["headers"]
         self.assertEqual(called_headers["Authorization"], "Bearer test_token")
+        self.assertEqual(mock_post.call_args.args[0], "https://ippanel.boil.network/api/v1/changeIP/")
+        self.assertFalse(mock_post.call_args.kwargs["allow_redirects"])
 
     @patch("requests.post")
     def test_call_boil_change_ip_error_400(self, mock_post):
@@ -187,6 +189,7 @@ class TestBoilNetworkUtils(unittest.TestCase):
 
         ip = call_boil_get_ip("https://ippanel.boil.network", "test_token")
         self.assertEqual(ip, "103.150.12.34")
+        self.assertEqual(mock_post.call_args.args[0], "https://ippanel.boil.network/api/v1/getIP")
 
 
 class TestIPChangeService(unittest.IsolatedAsyncioTestCase):
@@ -259,6 +262,63 @@ class TestIPChangeService(unittest.IsolatedAsyncioTestCase):
 
         st = load_state()
         self.assertEqual(st.get("boil_uses_left"), 3)
+
+    @patch("services.ip_change_service.call_boil_change_ip")
+    @patch("services.ip_change_service.call_boil_get_ip", side_effect=RuntimeError("invalid token"))
+    async def test_boil_preflight_failure_does_not_submit_change(self, mock_get_ip, mock_api):
+        cfg = {"id": "boil", "ip_change_provider": "boil", "boil_api_token": "test_token"}
+        result = await perform_ip_change(server_config=cfg)
+        self.assertEqual(result.status, "BOIL_PREFLIGHT_ERROR")
+        mock_api.assert_not_called()
+
+    @patch("services.ip_change_service._update_dns_safely", return_value="Cloudflare synced")
+    @patch("services.ip_change_service._wait_for_boil_ip_change", return_value="")
+    @patch("services.ip_change_service.call_boil_change_ip", return_value={"ok": True, "uses_left": 3})
+    @patch("services.ip_change_service.call_boil_get_ip")
+    async def test_boil_recovers_after_disconnect_without_submitting_again(self, mock_get_ip, mock_api, mock_wait, mock_dns):
+        from bot import VPSChangeIPBot
+        from services.ip_change_service import build_result_message, reconcile_boil_change
+        from utils.state import load_server_state
+
+        cfg = {"id": "boil", "ip_change_provider": "boil", "boil_api_token": "test_token"}
+        mock_get_ip.side_effect = ["192.0.2.1", RuntimeError("offline"), "192.0.2.2"]
+        result = await perform_ip_change(server_config=cfg, chat_ids=("123", "456"))
+        self.assertEqual(result.status, "BOIL_PENDING")
+        self.assertIn("待确认", build_result_message(result))
+        self.assertEqual((await perform_ip_change(server_config=cfg)).status, "BOIL_ALREADY_PENDING")
+        self.assertIsNone(await reconcile_boil_change(cfg))
+        mock_dns.assert_not_called()
+
+        completed, chat_ids = await reconcile_boil_change(cfg)
+        self.assertEqual(completed.status, "BOIL_SUCCESS")
+        self.assertEqual(chat_ids, ["123", "456"])
+        mock_api.assert_called_once()
+        mock_dns.assert_called_once_with("192.0.2.2", cfg)
+        state = load_server_state("boil")
+        self.assertIsNone(state["boil_pending_change"])
+        self.assertTrue(state["pending_notify"])
+        self.assertEqual(state["last_new_ip"], "192.0.2.2")
+        context = MagicMock()
+        context.bot.send_message = AsyncMock()
+        await VPSChangeIPBot().try_send_pending_notifications(context)
+        self.assertEqual(
+            [call.kwargs["chat_id"] for call in context.bot.send_message.await_args_list],
+            ["123", "456"],
+        )
+        self.assertFalse(load_server_state("boil")["pending_notify"])
+
+    @patch("services.ip_change_service.call_boil_change_ip")
+    @patch("services.ip_change_service.call_boil_get_ip", return_value="192.0.2.1")
+    async def test_boil_explicit_failure_and_transport_timeout_have_different_outcomes(self, mock_get_ip, mock_api):
+        from utils.network import BoilAPIError, ChangeIPTimeoutError
+        from utils.state import load_server_state
+
+        cfg = {"id": "boil", "ip_change_provider": "boil", "boil_api_token": "test_token"}
+        mock_api.side_effect = [BoilAPIError("HTTP 400"), ChangeIPTimeoutError("offline")]
+        self.assertEqual((await perform_ip_change(server_config=cfg)).status, "BOIL_ERROR")
+        self.assertIsNone(load_server_state("boil")["boil_pending_change"])
+        self.assertEqual((await perform_ip_change(server_config=cfg)).status, "BOIL_PENDING")
+        self.assertEqual(load_server_state("boil")["boil_pending_change"]["old_ip"], "192.0.2.1")
 
     @patch("requests.get")
     @patch("services.ip_change_service.get_active_public_ipv4")
@@ -2723,8 +2783,12 @@ class TestMainMenuDashboardAsync(unittest.IsolatedAsyncioTestCase):
         mock_check.assert_called_once()
 
         mock_update.callback_query.data = "main_menu:change"
+        background_tasks = []
+        mock_context.application.create_task.side_effect = lambda coro, **_: background_tasks.append(asyncio.create_task(coro))
         await bot.main_menu_callback(mock_update, mock_context)
-        mock_change.assert_called_once()
+        mock_context.application.create_task.assert_called_once()
+        await background_tasks[0]
+        mock_change.assert_awaited_once()
 
         mock_update.callback_query.data = "main_menu:stream"
         await bot.main_menu_callback(mock_update, mock_context)

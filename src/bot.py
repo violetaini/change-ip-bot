@@ -44,7 +44,7 @@ from utils.user_cache import (
     parse_and_resolve_user_id,
     record_known_user,
 )
-from handlers.ip_change import change_ip_handler, do_change_single_server
+from handlers.ip_change import change_ip_handler
 from handlers.ip_check import check_ip_status, do_check_single_server
 from handlers.ip_quality import (
     crop_report_area,
@@ -68,6 +68,7 @@ from services.ip_change_service import (
     build_result_message,
     perform_ip_change,
     persist_result_for_notification,
+    reconcile_boil_change,
 )
 from services.dns_update_service import (
     SUPPORTED_DNS_PROVIDERS,
@@ -87,6 +88,7 @@ from utils.state import (
     mark_notification_sent,
     mark_sending_notify,
     set_user_selected_server,
+    update_server_state_keys,
 )
 from utils.network import call_boil_get_ip, get_current_ip
 from utils.redact import redact_text
@@ -481,7 +483,7 @@ class VPSChangeIPBot:
         elif action == "check":
             await check_ip_status(update, context)
         elif action == "change":
-            await change_ip_handler(update, context)
+            context.application.create_task(change_ip_handler(update, context), update=update)
         elif action == "ip_status":
             await self.ip_status(update, context)
         elif action == "stream":
@@ -532,7 +534,7 @@ class VPSChangeIPBot:
     async def auto_change_job(self, context: ContextTypes.DEFAULT_TYPE):
         job_data = context.job.data if context.job and isinstance(context.job.data, dict) else {}
         server_id = job_data.get("server_id")
-        server_cfg = get_server_config(server_id) if server_id else None
+        server_cfg = get_server_config(server_id)
 
         sid = server_cfg.get("id", "default") if server_cfg else "default"
         sname = server_cfg.get("name", sid) if server_cfg else sid
@@ -542,13 +544,20 @@ class VPSChangeIPBot:
         retry_count = int(cfg.get("auto_change_retry_count", 5))
         retry_delay = int(cfg.get("auto_change_retry_delay_seconds", 60))
         max_attempts = max(1, retry_count + 1)
+        chat_ids = (
+            [x.strip() for x in str(cfg.get("telegram_chat_id", config.get("telegram_chat_id", ""))).split(",") if x.strip()]
+            if cfg.get("auto_change_notify", True)
+            else []
+        )
         result = None
 
         for attempt in range(1, max_attempts + 1):
-            result = await perform_ip_change(trigger="auto", server_config=server_cfg)
+            result = await perform_ip_change(trigger="auto", server_config=server_cfg, chat_ids=tuple(chat_ids))
             if result.success:
                 if attempt > 1:
                     result.message = f"{result.message}；自动重试第 {attempt - 1} 次后成功"
+                break
+            if result.status in ("BOIL_PENDING", "BOIL_ALREADY_PENDING", "BOIL_ERROR"):
                 break
 
             logger.warning(
@@ -558,21 +567,21 @@ class VPSChangeIPBot:
             if attempt < max_attempts:
                 await asyncio.sleep(max(1, retry_delay))
 
-        if result and not result.success and max_attempts > 1:
-            result.message = f"{result.message}；已尝试 {max_attempts} 次，仍未成功"
+        else:
+            if max_attempts > 1:
+                result.message = f"{result.message}；已尝试 {max_attempts} 次，仍未成功"
 
-        if not cfg.get("auto_change_notify", True):
-            return
-
-        chat_ids = [x.strip() for x in str(cfg.get("telegram_chat_id", config.get("telegram_chat_id", ""))).split(",") if x.strip()]
-        if not chat_ids:
+        if not chat_ids or result.status == "BOIL_ALREADY_PENDING":
             return
 
         await self.send_change_result_notifications(context, result, chat_ids)
 
-        if result and result.success:
-            await self.send_dns_verify_report(context, chat_ids, result.new_ip, server_config=server_cfg)
-            await self.send_auto_quality_report(context, chat_ids, server_config=server_cfg)
+        if result.success:
+            await self.send_auto_change_reports(context, chat_ids, result.new_ip, server_cfg)
+
+    async def send_auto_change_reports(self, context, chat_ids, new_ip, server_cfg):
+        await self.send_dns_verify_report(context, chat_ids, new_ip, server_config=server_cfg)
+        await self.send_auto_quality_report(context, chat_ids, server_config=server_cfg)
 
     async def send_change_result_notifications(
         self,
@@ -583,7 +592,9 @@ class VPSChangeIPBot:
         if not result or not chat_ids:
             return
 
-        text = await persist_result_for_notification(result, chat_id=chat_ids[0])
+        sid = getattr(result, "server_id", "default")
+        text = await persist_result_for_notification(result, chat_id=chat_ids[0], pending_chat_ids=chat_ids)
+        mark_sending_notify(True, server_id=sid)
         failed_chat_ids = []
 
         for chat_id in chat_ids:
@@ -594,11 +605,23 @@ class VPSChangeIPBot:
                 failed_chat_ids.append(chat_id)
                 logger.warning(f"发送自动换IP结果通知失败，将等待恢复后补发: chat_id={chat_id}, error={e}")
 
-        sid = getattr(result, "server_id", "default")
         if failed_chat_ids:
-            await persist_result_for_notification(result, chat_id=failed_chat_ids[0])
+            update_server_state_keys(sid, {"pending_chat_ids": failed_chat_ids, "sending_notify": False})
         else:
             mark_notification_sent(server_id=sid)
+
+    async def reconcile_boil_changes(self, context: ContextTypes.DEFAULT_TYPE):
+        servers = get_servers()
+        results = await asyncio.gather(*(reconcile_boil_change(server) for server in servers), return_exceptions=True)
+        for server, outcome in zip(servers, results):
+            if isinstance(outcome, Exception):
+                logger.error(f"[{server['id']} Boil] 后台确认换IP出错: {outcome}")
+            elif outcome:
+                result, chat_ids = outcome
+                if result.success and result.trigger == "auto" and chat_ids:
+                    context.application.create_task(
+                        self.send_auto_change_reports(context, chat_ids, result.new_ip, server)
+                    )
 
     async def try_send_pending_notifications(self, context: ContextTypes.DEFAULT_TYPE):
         pending_list = get_all_pending_notifications()
@@ -610,18 +633,24 @@ class VPSChangeIPBot:
                 continue
 
             chat_id = pending.get("last_chat_id") or str(config.get("telegram_chat_id", "")).split(",")[0].strip()
+            chat_ids = pending.get("pending_chat_ids") or ([chat_id] if chat_id else [])
             message = pending.get("last_message", "")
-            if not chat_id or not message:
+            if not chat_ids or not message:
                 continue
 
-            try:
-                mark_sending_notify(True, server_id=sid)
-                await context.bot.send_message(chat_id=chat_id, text=message)
+            mark_sending_notify(True, server_id=sid)
+            failed_chat_ids = []
+            for chat_id in chat_ids:
+                try:
+                    await context.bot.send_message(chat_id=chat_id, text=message)
+                except Exception as e:
+                    failed_chat_ids.append(chat_id)
+                    logger.warning(f"补发【{sid}】换IP结果通知失败，稍后重试: {e}")
+            if failed_chat_ids:
+                update_server_state_keys(sid, {"pending_chat_ids": failed_chat_ids, "sending_notify": False})
+            else:
                 mark_notification_sent(server_id=sid)
                 logger.info(f"已补发【{sid}】上次未送达的换IP结果通知")
-            except Exception as e:
-                mark_sending_notify(False, server_id=sid)
-                logger.warning(f"补发【{sid}】换IP结果通知失败，稍后重试: {e}")
 
     async def send_dns_verify_report(
         self,
@@ -2468,7 +2497,7 @@ class VPSChangeIPBot:
         if cmd == "check":
             await check_ip_status(update, context)
         elif cmd == "change":
-            await change_ip_handler(update, context)
+            context.application.create_task(change_ip_handler(update, context), update=update)
         elif cmd == "quality":
             await ip_quality_handler(update, context)
         elif cmd == "stream":
@@ -2626,6 +2655,15 @@ class VPSChangeIPBot:
 
     def setup_jobs(self):
         if self.app.job_queue:
+            for sid, pending in get_all_pending_notifications():
+                if pending.get("sending_notify"):
+                    mark_sending_notify(False, server_id=sid)
+            self.app.job_queue.run_repeating(
+                self.reconcile_boil_changes,
+                interval=30,
+                first=5,
+                name="boil_change_reconciliation_job",
+            )
             self.app.job_queue.run_repeating(
                 self.try_send_pending_notifications,
                 interval=30,
@@ -2668,7 +2706,7 @@ class VPSChangeIPBot:
         self.app.add_handler(CommandHandler("nodes", self.servers_handler))
         self.app.add_handler(CommandHandler("use", self.use_handler))
         self.app.add_handler(CommandHandler("check", check_ip_status))
-        self.app.add_handler(CommandHandler("change", change_ip_handler))
+        self.app.add_handler(CommandHandler("change", change_ip_handler, block=False))
         self.app.add_handler(CommandHandler("ip_status", self.ip_status))
         self.app.add_handler(CommandHandler("set_ip_mode", self.set_ip_mode))
         self.app.add_handler(CommandHandler("set_boil_token", self.set_boil_token))

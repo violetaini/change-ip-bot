@@ -17,10 +17,13 @@ from utils.logger import logger
 from utils.state import mark_notification_sent, mark_sending_notify
 from utils.task_locks import get_task_lock
 
+UNSAVED_CHANGE_STATUSES = {"LOCKED", "BOIL_ALREADY_PENDING"}
+
 
 async def do_change_single_server(server_cfg: Optional[Dict[str, Any]], chat_id: str = "") -> ChangeResult:
-    result = await perform_ip_change(trigger="manual", server_config=server_cfg)
-    await persist_result_for_notification(result, chat_id=chat_id)
+    result = await perform_ip_change(trigger="manual", server_config=server_cfg, chat_ids=(chat_id,) if chat_id else ())
+    if result.status not in UNSAVED_CHANGE_STATUSES:
+        await persist_result_for_notification(result, chat_id=chat_id)
     return result
 
 
@@ -69,25 +72,28 @@ async def change_ip_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines = ["🌐【全部服务器换IP执行结果】"]
         for res in results:
             status_icon = "✅" if res.success else "❌"
+            if res.status in ("BOIL_PENDING", "BOIL_ALREADY_PENDING"):
+                status_icon = "⏳"
             lines.append(f"\n{status_icon} 【{res.server_name}】: {res.status}\n{res.message}")
             if res.success and res.new_ip:
                 lines.append(f"  • 新IP: {res.new_ip}")
             if res.dns_message:
                 lines.append(f"  • DNS: {res.dns_message}")
+        saved = [res.server_id for res in results if res.status not in UNSAVED_CHANGE_STATUSES]
         try:
-            for s in servers:
-                mark_sending_notify(True, server_id=s["id"])
+            for sid in saved:
+                mark_sending_notify(True, server_id=sid)
             final_text = "\n".join(lines)
             try:
                 await status_msg.edit_text(final_text, reply_markup=change_markup)
             except Exception:
                 await msg.reply_text(final_text, reply_markup=change_markup)
-            for s in servers:
-                mark_notification_sent(server_id=s["id"])
+            for sid in saved:
+                mark_notification_sent(server_id=sid)
         except Exception as e:
             logger.warning(f"发送全部换IP结果失败: {e}")
-            for s in servers:
-                mark_sending_notify(False, server_id=s["id"])
+            for sid in saved:
+                mark_sending_notify(False, server_id=sid)
     else:
         sid = server_cfg.get("id", "default")
         sname = server_cfg.get("name", sid)
@@ -126,8 +132,10 @@ async def change_ip_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             status_msg = await msg.reply_text(ack_text)
 
         res = await do_change_single_server(server_cfg, chat_id=chat_id_str)
+        saved = res.status not in UNSAVED_CHANGE_STATUSES
         try:
-            mark_sending_notify(True, server_id=sid)
+            if saved:
+                mark_sending_notify(True, server_id=sid)
             text = build_result_message(res)
             hint = ""
             if is_multi_server_mode():
@@ -137,7 +145,9 @@ async def change_ip_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await status_msg.edit_text(final_text, reply_markup=change_markup)
             except Exception:
                 await msg.reply_text(final_text, reply_markup=change_markup)
-            mark_notification_sent(server_id=sid)
+            if saved:
+                mark_notification_sent(server_id=sid)
         except Exception as e:
             logger.warning(f"发送换IP结果失败，将等待恢复后补发: {e}")
-            mark_sending_notify(False, server_id=sid)
+            if saved:
+                mark_sending_notify(False, server_id=sid)

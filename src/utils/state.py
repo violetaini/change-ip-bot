@@ -140,10 +140,11 @@ def save_server_state(server_id: str, server_data: Dict[str, Any]) -> None:
 
 
 def update_server_state_keys(server_id: str, updates: Dict[str, Any]) -> None:
-    s_data = load_server_state(server_id)
-    s_data.update(updates)
-    s_data["updated_at"] = time.time()
-    save_server_state(server_id, s_data)
+    with _STATE_FILE_LOCK:
+        s_data = load_server_state(server_id)
+        s_data.update(updates)
+        s_data["updated_at"] = time.time()
+        save_server_state(server_id, s_data)
 
 
 def update_state_keys(updates: Dict[str, Any], server_id: str = "default") -> None:
@@ -166,24 +167,29 @@ def update_server_change_state(
     success: bool = False,
     chat_id: str = "",
     pending_notify: bool = False,
+    pending_chat_ids: Optional[list[str]] = None,
+    clear_boil_pending: bool = False,
 ) -> None:
-    s_data = load_server_state(server_id)
     now = time.time()
-    s_data["last_change_time"] = now
-    s_data["last_old_ip"] = old_ip
-    s_data["last_new_ip"] = new_ip
-    s_data["last_change_status"] = status
-    s_data["last_change_trigger"] = trigger
-    s_data["last_dns_result"] = dns_result
-    s_data["last_message"] = message
-    s_data["last_success"] = success
-    s_data["last_chat_id"] = str(chat_id or "")
-    s_data["pending_notify"] = pending_notify
-    s_data["sending_notify"] = False
-    s_data["updated_at"] = now
+    updates = {
+        "last_change_time": now,
+        "last_old_ip": old_ip,
+        "last_new_ip": new_ip,
+        "last_change_status": status,
+        "last_change_trigger": trigger,
+        "last_dns_result": dns_result,
+        "last_message": message,
+        "last_success": success,
+        "last_chat_id": str(chat_id or ""),
+        "pending_notify": pending_notify,
+        "pending_chat_ids": pending_chat_ids or [],
+        "sending_notify": False,
+    }
     if not pending_notify:
-        s_data["notified_at"] = now
-    save_server_state(server_id, s_data)
+        updates["notified_at"] = now
+    if clear_boil_pending:
+        updates["boil_pending_change"] = None
+    update_server_state_keys(server_id, updates)
 
 
 def update_change_state(

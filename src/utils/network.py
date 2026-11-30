@@ -19,6 +19,10 @@ class ChangeIPTimeoutError(Exception):
     pass
 
 
+class BoilAPIError(RuntimeError):
+    """Boil explicitly rejected the request."""
+
+
 def is_valid_ipv4(ip: str) -> bool:
     if not ip or not IPV4_RE.match(ip):
         return False
@@ -274,7 +278,7 @@ def verify_public_ip_matches(target_ip: str) -> bool:
 
 def call_boil_change_ip(base_url: str, token: str, timeout: int = 30) -> Dict[str, Any]:
     clean_base = str(base_url or "https://ippanel.boil.network").strip().rstrip("/")
-    url = f"{clean_base}/api/v1/changeIP"
+    url = f"{clean_base}/api/v1/changeIP/"
     headers = {
         "Authorization": f"Bearer {str(token or '').strip()}",
         "Content-Type": "application/json",
@@ -282,7 +286,7 @@ def call_boil_change_ip(base_url: str, token: str, timeout: int = 30) -> Dict[st
     }
 
     try:
-        response = requests.post(url, headers=headers, timeout=timeout)
+        response = requests.post(url, headers=headers, timeout=timeout, allow_redirects=False)
     except requests.exceptions.ReadTimeout as e:
         raise ChangeIPTimeoutError(f"Boil API 读取超时（{timeout}秒）") from e
     except requests.exceptions.ConnectTimeout as e:
@@ -294,7 +298,7 @@ def call_boil_change_ip(base_url: str, token: str, timeout: int = 30) -> Dict[st
 
     try:
         data = response.json()
-    except json.JSONDecodeError:
+    except requests.exceptions.JSONDecodeError:
         raise RuntimeError(f"Boil API 未返回有效JSON: {response.text.strip()[:200]}")
 
     if not isinstance(data, dict):
@@ -302,11 +306,10 @@ def call_boil_change_ip(base_url: str, token: str, timeout: int = 30) -> Dict[st
 
     logger.info(f"Boil 换IP API 响应 (HTTP {response.status_code}): {redact_text(str(data))}")
 
-    if response.status_code in (400, 405):
-        err_msg = str(data.get("error") or data.get("message") or f"HTTP {response.status_code}")
-        raise RuntimeError(f"Boil 接口错误: {err_msg}")
-
-    if not response.ok:
+    if response.status_code in (400, 405) or (response.status_code == 200 and data.get("ok") is not True):
+        err_msg = str(data.get("error") or data.get("message") or "未返回成功状态")
+        raise BoilAPIError(f"Boil 接口错误 (HTTP {response.status_code}): {err_msg}")
+    if response.status_code != 200:
         raise RuntimeError(f"Boil API HTTP错误 {response.status_code}: {data}")
 
     return data
@@ -322,20 +325,23 @@ def call_boil_get_ip(base_url: str, token: str, timeout: int = 30) -> str:
     }
 
     try:
-        response = requests.post(url, headers=headers, timeout=timeout)
+        response = requests.post(url, headers=headers, timeout=timeout, allow_redirects=False)
     except Exception as e:
         raise RuntimeError(f"Boil 获取IP请求失败: {e}") from e
 
     try:
         data = response.json()
-    except json.JSONDecodeError:
+    except requests.exceptions.JSONDecodeError:
         raise RuntimeError(f"Boil 获取IP未返回有效JSON: {response.text.strip()[:200]}")
+
+    if not isinstance(data, dict):
+        raise RuntimeError("Boil 获取IP返回格式异常")
 
     if response.status_code in (400, 405):
         err_msg = str(data.get("error") or f"HTTP {response.status_code}")
         raise RuntimeError(f"Boil 获取IP失败: {err_msg}")
 
-    if not response.ok or not data.get("ok"):
+    if response.status_code != 200 or data.get("ok") is not True:
         raise RuntimeError(f"Boil 获取IP异常: {data}")
 
     ip = str(data.get("ip", "")).strip()

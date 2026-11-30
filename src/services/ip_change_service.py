@@ -14,6 +14,7 @@ from config import config, get_server_config, get_servers, is_multi_server_mode
 from services.dns_update_service import update_dns_if_enabled
 from utils.logger import logger
 from utils.network import (
+    BoilAPIError,
     ChangeIPTimeoutError,
     call_boil_change_ip,
     call_boil_get_ip,
@@ -54,6 +55,7 @@ class _ServerChangeLocksProxy(dict):
 
 
 _SERVER_CHANGE_LOCKS = _ServerChangeLocksProxy()
+BOIL_CONFIRM_WINDOW_SECONDS = 30 * 60
 
 
 def get_server_change_lock(server_id: str) -> asyncio.Lock:
@@ -100,8 +102,13 @@ def build_result_message(result: ChangeResult) -> str:
             f"新IP: {result.new_ip or '未知'}\n"
             f"DNS结果: {result.dns_message or '未执行'}"
         )
+    heading = {
+        "BOIL_PENDING": "IP更换结果待确认",
+        "BOIL_ALREADY_PENDING": "IP更换结果待确认",
+        "BOIL_UNCONFIRMED": "IP更换结果未确认",
+    }.get(result.status, "IP更换失败")
     return (
-        f"{title}IP更换失败\n"
+        f"{title}{heading}\n"
         f"状态: {result.status}\n"
         f"说明: {result.message}\n"
         f"旧IP: {result.old_ip or '未知'}\n"
@@ -124,11 +131,11 @@ async def _wait_for_public_ip_change(old_ip: str, retries: int = 12, delay: int 
     return ""
 
 
-async def _wait_for_boil_ip_change(old_ip: str, base_url: str, token: str, retries: int = 18, delay: int = 5) -> str:
+async def _wait_for_boil_ip_change(old_ip: str, base_url: str, token: str, retries: int = 2, delay: int = 5) -> str:
     for idx in range(retries):
         await asyncio.sleep(delay)
         try:
-            current_ip = await asyncio.to_thread(call_boil_get_ip, base_url, token, 15)
+            current_ip = await asyncio.to_thread(call_boil_get_ip, base_url, token, 5)
             logger.info(f"Boil API 轮询第 {idx + 1}/{retries} 次，当前返回IP: {current_ip}")
             if current_ip and current_ip != old_ip:
                 return current_ip
@@ -525,12 +532,38 @@ async def _perform_fachost_ip_change(server_config: Optional[Dict[str, Any]] = N
         )
 
 
-async def _perform_boil_ip_change(server_config: Optional[Dict[str, Any]] = None, trigger: str = "manual") -> ChangeResult:
+async def _finish_boil_ip_change(result: ChangeResult, new_ip: str, server_config: Optional[Dict[str, Any]]) -> None:
+    uses_left = (result.raw or {}).get("uses_left")
+    uses_info = f"；今日剩余配额: {uses_left}次" if uses_left is not None else ""
+    result.dns_message = await asyncio.to_thread(_update_dns_safely, new_ip, server_config)
+    result.success = True
+    result.status = "BOIL_SUCCESS"
+    result.message = f"Boil 换IP成功{uses_info}"
+    result.new_ip = new_ip
+
+
+async def _perform_boil_ip_change(
+    server_config: Optional[Dict[str, Any]] = None,
+    trigger: str = "manual",
+    chat_ids: tuple[str, ...] = (),
+) -> ChangeResult:
     cfg = server_config if server_config is not None else config
     sid = str(cfg.get("id") or "default").strip()
     sname = str(cfg.get("name") or sid).strip()
 
     state = load_server_state(sid)
+    pending = state.get("boil_pending_change")
+    if pending:
+        return ChangeResult(
+            success=False,
+            status="BOIL_ALREADY_PENDING",
+            message="已有一次 Boil 换IP待确认，正在后台查询新IP。",
+            old_ip=pending["old_ip"],
+            trigger=trigger,
+            server_id=sid,
+            server_name=sname,
+        )
+
     now = time.time()
     next_allowed_at = float(state.get("boil_next_allowed_at", 0) or 0)
     if now < next_allowed_at:
@@ -557,81 +590,115 @@ async def _perform_boil_ip_change(server_config: Optional[Dict[str, Any]] = None
             server_name=sname,
         )
 
-    boil_old_ip = ""
     try:
-        boil_old_ip = await asyncio.to_thread(call_boil_get_ip, base_url, token, 15)
+        boil_old_ip = await asyncio.to_thread(call_boil_get_ip, base_url, token, 5)
         logger.info(f"[{sname} Boil] 更换前当前IP: {boil_old_ip}")
     except Exception as e:
-        logger.warning(f"[{sname} Boil] 更换前通过API获取IP失败，尝试本机公网IP兜底: {e}")
-        try:
-            boil_old_ip = await asyncio.to_thread(get_current_ip)
-        except Exception:
-            pass
-
-    try:
-        api_data = await asyncio.to_thread(call_boil_change_ip, base_url, token, 30)
-    except ChangeIPTimeoutError as e:
         return ChangeResult(
             success=False,
-            status="TIMEOUT",
-            message=f"Boil API 请求超时: {e}",
-            old_ip=boil_old_ip,
-            trigger=trigger,
-            server_id=sid,
-            server_name=sname,
-        )
-    except Exception as e:
-        logger.error(f"调用 Boil 换IP接口失败: {e}")
-        return ChangeResult(
-            success=False,
-            status="BOIL_ERROR",
-            message=f"Boil 换IP失败: {redact_text(str(e))}",
-            old_ip=boil_old_ip,
+            status="BOIL_PREFLIGHT_ERROR",
+            message=f"无法通过 Boil 查询当前IP，换IP请求未发送。请检查目标机器的 Token 和 Boil 接口：{redact_text(str(e))}",
             trigger=trigger,
             server_id=sid,
             server_name=sname,
         )
 
-    next_allowed = float(api_data.get("next_allowed_at") or 0)
-    uses_left = api_data.get("uses_left")
-    update_server_state_keys(sid, {
-        "boil_next_allowed_at": next_allowed,
-        "boil_uses_left": uses_left if uses_left is not None else -1,
-    })
-
-    # 优先通过 Boil API 轮询新IP（每5秒检查一次，最多等待90秒）
-    new_ip = await _wait_for_boil_ip_change(boil_old_ip, base_url, token, retries=18, delay=5)
-    if not new_ip:
-        # 兜底：如果 API 未返回新 IP，尝试检查目标公网 IP
-        new_ip = await _wait_for_public_ip_change(boil_old_ip, retries=3, delay=3, server_config=cfg)
-
-    if not new_ip:
-        uses_info = f"，今日剩余配额: {uses_left}次" if uses_left is not None else ""
-        return ChangeResult(
-            success=False,
-            status="WAIT_IP_TIMEOUT",
-            message=f"Boil 更换任务已下发{uses_info}，但在规定等待时间内未能通过API获取到新IP",
-            old_ip=boil_old_ip,
-            trigger=trigger,
-            raw=api_data,
-            server_id=sid,
-            server_name=sname,
-        )
-
-    dns_message = await asyncio.to_thread(_update_dns_safely, new_ip, server_config)
-    uses_info = f"；今日剩余配额: {uses_left}次" if uses_left is not None else ""
-    return ChangeResult(
-        success=True,
-        status="BOIL_SUCCESS",
-        message=f"Boil 换IP成功{uses_info}",
+    pending = {
+        "old_ip": boil_old_ip,
+        "trigger": trigger,
+        "chat_ids": list(chat_ids),
+        "expires_at": time.time() + BOIL_CONFIRM_WINDOW_SECONDS,
+    }
+    update_server_state_keys(sid, {"boil_pending_change": pending})
+    result = ChangeResult(
+        success=False,
+        status="BOIL_PENDING",
+        message="Boil 换IP请求的响应未能确认，正在后台查询新IP。",
         old_ip=boil_old_ip,
-        new_ip=new_ip,
-        dns_message=dns_message,
         trigger=trigger,
-        raw=api_data,
         server_id=sid,
         server_name=sname,
     )
+    try:
+        api_data = await asyncio.to_thread(call_boil_change_ip, base_url, token, 30)
+    except BoilAPIError as e:
+        update_server_state_keys(sid, {"boil_pending_change": None})
+        result.status = "BOIL_ERROR"
+        result.message = f"Boil 换IP请求被拒绝：{redact_text(str(e))}"
+        return result
+    except Exception as e:
+        logger.error(f"调用 Boil 换IP接口失败: {e}")
+        return result
+
+    uses_left = api_data.get("uses_left")
+    next_allowed = api_data.get("next_allowed_at")
+    pending["uses_left"] = uses_left
+    update_server_state_keys(sid, {
+        "boil_pending_change": pending,
+        "boil_next_allowed_at": next_allowed if isinstance(next_allowed, (int, float)) else 0,
+        "boil_uses_left": uses_left if uses_left is not None else -1,
+    })
+
+    result.raw = api_data
+    uses_info = f"；今日剩余配额: {uses_left}次" if uses_left is not None else ""
+    result.message = f"Boil 已接受换IP请求，正在后台查询新IP{uses_info}。"
+    new_ip = await _wait_for_boil_ip_change(boil_old_ip, base_url, token)
+    if new_ip:
+        await _finish_boil_ip_change(result, new_ip, server_config)
+        update_server_state_keys(sid, {"boil_pending_change": None})
+    return result
+
+
+async def reconcile_boil_change(server_config: Dict[str, Any]) -> Optional[tuple[ChangeResult, list[str]]]:
+    if get_ip_change_provider_name(server_config) != "boil":
+        return
+    sid = str(server_config.get("id") or "default").strip()
+    lock = get_server_change_lock(sid)
+    if lock.locked():
+        return
+
+    async with lock:
+        state = load_server_state(sid)
+        pending = state.get("boil_pending_change")
+        if not pending or state.get("sending_notify"):
+            return
+        token = str(server_config.get("boil_api_token", "")).strip()
+        base_url = str(server_config.get("boil_api_base_url", "https://ippanel.boil.network")).strip()
+        old_ip = pending["old_ip"]
+        new_ip = ""
+        if token:
+            try:
+                new_ip = await asyncio.to_thread(call_boil_get_ip, base_url, token, 5)
+            except Exception as e:
+                logger.warning(f"[{sid} Boil] 后台查询新IP失败: {e}")
+        if not new_ip or new_ip == old_ip:
+            if time.time() < pending["expires_at"]:
+                return
+            new_ip = ""
+
+        result = ChangeResult(
+            success=False,
+            status="BOIL_UNCONFIRMED",
+            message="查询结束时仍未确认新IP，请在 Boil 面板核对本次换IP结果。",
+            old_ip=old_ip,
+            trigger=pending["trigger"],
+            raw={"uses_left": pending.get("uses_left")},
+            server_id=sid,
+            server_name=str(server_config.get("name") or sid),
+        )
+        if new_ip:
+            await _finish_boil_ip_change(result, new_ip, server_config)
+        if load_server_state(sid).get("sending_notify"):
+            return
+        chat_ids = pending["chat_ids"]
+        await persist_result_for_notification(
+            result,
+            chat_id=chat_ids[0] if chat_ids else "",
+            pending_chat_ids=chat_ids,
+            pending_notify=bool(chat_ids),
+            clear_boil_pending=True,
+        )
+        return result, chat_ids
 
 
 _perform_classic_ip_change = _perform_fachost_ip_change
@@ -641,6 +708,7 @@ async def perform_ip_change(
     trigger: str = "manual",
     server_id: Optional[str] = None,
     server_config: Optional[Dict[str, Any]] = None,
+    chat_ids: tuple[str, ...] = (),
 ) -> ChangeResult:
     if server_id is None and server_config is None and not is_multi_server_mode():
         target_cfg = None
@@ -669,7 +737,7 @@ async def perform_ip_change(
         cfg_for_prov = target_cfg if target_cfg is not None else config
         provider = get_ip_change_provider_name(cfg_for_prov)
         if provider == "boil":
-            res = await _perform_boil_ip_change(server_config=target_cfg, trigger=trigger)
+            res = await _perform_boil_ip_change(server_config=target_cfg, trigger=trigger, chat_ids=chat_ids)
         elif provider == "generic":
             res = await _perform_generic_ip_change(server_config=target_cfg, trigger=trigger)
         else:
@@ -679,7 +747,14 @@ async def perform_ip_change(
         return res
 
 
-async def persist_result_for_notification(result: ChangeResult, chat_id: str = "") -> str:
+async def persist_result_for_notification(
+    result: ChangeResult,
+    chat_id: str = "",
+    *,
+    pending_chat_ids: Optional[list[str]] = None,
+    pending_notify: bool = True,
+    clear_boil_pending: bool = False,
+) -> str:
     text = build_result_message(result)
     sid = result.server_id or "default"
     update_server_change_state(
@@ -692,6 +767,8 @@ async def persist_result_for_notification(result: ChangeResult, chat_id: str = "
         message=text,
         success=result.success,
         chat_id=str(chat_id) if chat_id else "",
-        pending_notify=True,
+        pending_notify=pending_notify,
+        pending_chat_ids=pending_chat_ids,
+        clear_boil_pending=clear_boil_pending,
     )
     return text
