@@ -4,11 +4,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from typing import Any, Dict, Optional
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
@@ -20,6 +21,29 @@ from utils.redact import redact_text
 from utils.task_locks import get_task_lock
 
 SVG_URL_RE = re.compile(r'https?://[^\s"\'<>]+\.svg(?:\?[^\s"\'<>]*)?', re.IGNORECASE)
+ANSI_CONTROL_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+REPORT_HEADER_RE = re.compile(
+    r"^[ \t]*(?:IP QUALITY CHECK REPORT|IP质量体检报告)"
+    r"[ \t]*(?:\(LITE\))?[ \t]*[:：][ \t]*(?P<address>[0-9a-f.*:]+)[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+REPORT_FOOTER_RE = re.compile(r"^={24,}[ \t]*\n[^\n]*", re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class QualityReport:
+    label: str
+    url: str = ""
+    body: str = ""
+
+    @property
+    def source_note(self) -> str:
+        return f"🔗 原始报告: {self.url}" if self.url else "🖥 本地生成的报告图片"
+
+    def link_or_text(self) -> str:
+        if self.url:
+            return f"已自动降级为报告链接：\n🔗 {self.url}"
+        return f"报告正文：\n{redact_text(self.body)[:3000]}"
 
 
 def run_quality_command(cmd: str, server_config: Optional[Dict[str, Any]] = None) -> tuple[int, str]:
@@ -84,6 +108,83 @@ def extract_svg_urls(text: str) -> list[str]:
 def extract_svg_url(text: str) -> str:
     urls = extract_svg_urls(text)
     return urls[0] if urls else ""
+
+
+def extract_quality_reports(output: str, explicit_flag: str = "") -> list[QualityReport]:
+    plain = re.sub(r"\r\n|\n\r|\r", "\n", ANSI_CONTROL_RE.sub("", output or ""))
+    headers = list(REPORT_HEADER_RE.finditer(plain))
+    if not headers:
+        explicit_label = {"-4": "IPv4", "-6": "IPv6"}.get(explicit_flag)
+        labels = ("IPv4", "IPv6")
+        return [
+            QualityReport(explicit_label or (labels[idx] if idx < len(labels) else f"节点 {idx + 1}"), url)
+            for idx, url in enumerate(extract_svg_urls(plain))
+        ]
+
+    reports = []
+    for idx, header in enumerate(headers):
+        end = headers[idx + 1].start() if idx + 1 < len(headers) else len(plain)
+        section = plain[header.start():end]
+        footer = REPORT_FOOTER_RE.search(section)
+        if footer:
+            body = section[:footer.end()]
+        else:
+            body = "\n".join(line for line in section.splitlines() if not SVG_URL_RE.search(line))
+        label = "IPv6" if ":" in header["address"] else "IPv4"
+        reports.append(QualityReport(label, url=extract_svg_url(section), body=body.strip()))
+    return reports
+
+
+def _quality_text_font(size: int):
+    if shutil.which("fc-match"):
+        try:
+            match = subprocess.run(
+                ["fc-match", "-f", "%{file}\n%{index}", "WenQuanYi Zen Hei Mono:lang=zh"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=3,
+            )
+            path, index = match.stdout.splitlines()
+            return ImageFont.truetype(path, size, index=int(index))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    for name in ("msyh.ttc", "NotoSansMonoCJK-Regular.ttc", "DejaVuSansMono.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
+def render_quality_text_to_jpg(body: str, jpg_path: str) -> None:
+    lines = redact_text(body).expandtabs(4).splitlines()
+    if len(lines) > 180:
+        lines = lines[:179] + ["…"]
+    lines = [line if len(line) <= 160 else line[:159] + "…" for line in lines]
+    font = _quality_text_font(23)
+    padding, line_height = 28, 32
+    width = max(540, int(max((font.getlength(line) for line in lines), default=0)) + 2 * padding + 2)
+    height = len(lines) * line_height + 2 * padding
+    image = Image.new("RGB", (width, height), "#121820")
+    draw = ImageDraw.Draw(image)
+    for idx, line in enumerate(lines):
+        draw.text((padding, padding + idx * line_height), line, fill="#90dded" if idx == 0 else "#e8edf5", font=font)
+    image.save(jpg_path, format="JPEG", quality=93)
+
+
+def render_quality_report(report: QualityReport, jpg_path: str) -> None:
+    if report.url:
+        try:
+            png_path = str(Path(jpg_path).with_suffix(".png"))
+            render_svg_url_to_png(report.url, png_path)
+            crop_report_area(png_path, jpg_path)
+            return
+        except Exception:
+            if not report.body:
+                raise
+            logger.warning(f"【{report.label}】SVG 预览生成失败，使用报告正文生成图片")
+    render_quality_text_to_jpg(report.body, jpg_path)
 
 
 def find_browser_binary() -> str:
@@ -307,11 +408,11 @@ async def ip_quality_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
             return_code, output = await loop.run_in_executor(None, _exec)
             logger.info(f"【{sname}】IP 质量检测命令返回码: {return_code}")
 
-            svg_urls = extract_svg_urls(output)
-            if not svg_urls:
+            reports = extract_quality_reports(output, explicit_flag)
+            if not reports:
                 preview = output[-3000:] if output else "无输出"
                 err_text = (
-                    "IP 质量检测完成，但没有识别到 SVG 链接。\n"
+                    "IP 质量检测完成，但没有识别到报告正文或 SVG 链接。\n"
                     f"命令返回码：{return_code}\n\n"
                     f"最近输出：\n{redact_text(preview)}"
                 )
@@ -328,28 +429,16 @@ async def ip_quality_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
             successful_items = []
             failed_items = []
 
-            total_reports = len(svg_urls)
-            for idx, svg_url in enumerate(svg_urls):
-                png_path = str(Path(tmp_dir) / f"report_{idx}.png")
+            for idx, report in enumerate(reports):
                 jpg_path = str(Path(tmp_dir) / f"report_{idx}.jpg")
-                if explicit_flag == "-4":
-                    label = "IPv4"
-                elif explicit_flag == "-6":
-                    label = "IPv6"
-                elif total_reports >= 2:
-                    label = "IPv4" if idx == 0 else "IPv6" if idx == 1 else f"节点 {idx + 1}"
-                else:
-                    label = "IPv4 / 单栈"
-
                 try:
-                    await loop.run_in_executor(None, render_svg_url_to_png, svg_url, png_path)
-                    await loop.run_in_executor(None, crop_report_area, png_path, jpg_path)
-                    successful_items.append({"label": label, "jpg_path": jpg_path, "url": svg_url})
+                    await asyncio.to_thread(render_quality_report, report, jpg_path)
+                    successful_items.append((report, jpg_path))
                 except Exception as render_err:
-                    logger.warning(f"【{label}】IP质量图片渲染失败: {render_err}")
-                    failed_items.append({"label": label, "error": str(render_err), "url": svg_url})
+                    logger.warning(f"【{report.label}】IP质量图片渲染失败: {render_err}")
+                    failed_items.append((report, str(render_err)))
 
-            if failed_items and not successful_items:
+            if not successful_items and any(report.url for report, _ in failed_items):
                 try:
                     from utils.system_deps import ensure_system_dependencies
                     loop.run_in_executor(None, ensure_system_dependencies)
@@ -358,16 +447,16 @@ async def ip_quality_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
             prefix = f"【{sname}】" if is_multi_server_mode() else ""
             if len(successful_items) == 1:
-                item = successful_items[0]
+                report, jpg_path = successful_items[0]
                 if query and query.message:
                     try:
                         await query.message.delete()
                     except Exception:
                         pass
-                with open(item["jpg_path"], "rb") as f:
+                with open(jpg_path, "rb") as f:
                     await msg.reply_photo(
                         photo=f,
-                        caption=f"{prefix}【{item['label']}】IP 质量检测完成，图片预览已附上。\n🔗 原始报告: {item['url']}",
+                        caption=f"{prefix}【{report.label}】IP 质量检测完成，图片预览已附上。\n{report.source_note}",
                         reply_markup=quality_back_markup,
                     )
             elif len(successful_items) > 1:
@@ -375,12 +464,12 @@ async def ip_quality_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 media = []
                 files_to_close = []
                 try:
-                    for item in successful_items:
-                        f = open(item["jpg_path"], "rb")
+                    for report, jpg_path in successful_items:
+                        f = open(jpg_path, "rb")
                         files_to_close.append(f)
                         media.append(InputMediaPhoto(
                             media=f,
-                            caption=f"{prefix}【{item['label']}】IP 质量检测报告\n🔗 原始报告: {item['url']}",
+                            caption=f"{prefix}【{report.label}】IP 质量检测报告\n{report.source_note}",
                         ))
                     await msg.reply_media_group(media=media)
                     fin_text = f"✅ {prefix}【双栈】IP 质量检测报告已发送，请查阅上方图片。"
@@ -398,12 +487,12 @@ async def ip_quality_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
                             await query.message.delete()
                         except Exception:
                             pass
-                    for idx, item in enumerate(successful_items):
+                    for idx, (report, jpg_path) in enumerate(successful_items):
                         markup = quality_back_markup if idx == len(successful_items) - 1 else None
-                        with open(item["jpg_path"], "rb") as f:
+                        with open(jpg_path, "rb") as f:
                             await msg.reply_photo(
                                 photo=f,
-                                caption=f"{prefix}【{item['label']}】IP 质量检测报告\n🔗 原始报告: {item['url']}",
+                                caption=f"{prefix}【{report.label}】IP 质量检测报告\n{report.source_note}",
                                 reply_markup=markup,
                             )
                 finally:
@@ -413,24 +502,16 @@ async def ip_quality_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
                         except Exception:
                             pass
 
-            if failed_items and not successful_items:
-                fail_lines = [
-                    f"{prefix}【{item['label']}】图片渲染失败（{redact_text(item['error'])}），已自动降级为报告链接：\n🔗 {item['url']}"
-                    for item in failed_items
-                ]
-                fail_text = "\n\n".join(fail_lines)
-                if query and query.message:
+            for idx, (report, error) in enumerate(failed_items):
+                fail_text = f"{prefix}【{report.label}】图片渲染失败（{redact_text(error)[:300]}），{report.link_or_text()}"
+                markup = quality_back_markup if not successful_items and idx == len(failed_items) - 1 else None
+                if query and query.message and not successful_items and idx == 0:
                     try:
-                        await query.edit_message_text(fail_text, reply_markup=quality_back_markup)
+                        await query.edit_message_text(fail_text, reply_markup=markup)
+                        continue
                     except Exception:
-                        await msg.reply_text(fail_text, reply_markup=quality_back_markup)
-                else:
-                    await msg.reply_text(fail_text, reply_markup=quality_back_markup)
-            elif failed_items:
-                for item in failed_items:
-                    await msg.reply_text(
-                        f"{prefix}【{item['label']}】图片渲染失败（{redact_text(item['error'])}），已自动降级为报告链接：\n🔗 {item['url']}"
-                    )
+                        pass
+                await msg.reply_text(fail_text, reply_markup=markup)
         except subprocess.TimeoutExpired:
             tout_text = f"{prefix}IP 质量检测超时，请稍后再试。"
             if query and query.message:

@@ -1068,6 +1068,23 @@ class TestSystemDeps(unittest.TestCase):
 
 
 class TestQualityDegradation(unittest.IsolatedAsyncioTestCase):
+    IPV6_LITE = (
+        "\r\x1b[1mIP质量体检报告(Lite)：\x1b[36m2001:db8:12:*:*:*:*:*\x1b[0m\n"
+        "\r基础信息：IPv6\n"
+        "\r========================================================================\n"
+        "\r检测次数汇总\n\n"
+        "stderr: progress output\n"
+    )
+    MIXED_REPORTS = (
+        "\r------------------------------------------------------------------------\n"
+        "\r\x1b[1mIP质量体检报告：\x1b[36m192.0.*.*\x1b[0m\n"
+        "\r基础信息：IPv4\n"
+        "\r========================================================================\n"
+        "\r检测次数汇总\n"
+        "\r原始报告: https://Report.Check.Place/ip/V4.svg\n"
+        "\r------------------------------------------------------------------------\n"
+    ) + IPV6_LITE
+
     @patch("handlers.ip_quality.check_user_permission")
     @patch("handlers.ip_quality.run_quality_command")
     @patch("handlers.ip_quality.render_svg_url_to_png")
@@ -1121,6 +1138,60 @@ class TestQualityDegradation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(urls[0], "https://Report.Check.Place/ip/ABC123V4.svg")
         self.assertEqual(urls[1], "https://Report.Check.Place/ip/XYZ789V6.svg")
         self.assertEqual(extract_svg_url(sample_output), "https://Report.Check.Place/ip/ABC123V4.svg")
+
+    def test_extract_quality_reports_keeps_unlinked_ipv6_and_excludes_progress(self):
+        from handlers.ip_quality import extract_quality_reports
+
+        ipv4, ipv6 = extract_quality_reports(self.MIXED_REPORTS)
+        self.assertEqual(ipv4.label, "IPv4")
+        self.assertEqual(ipv4.url, "https://Report.Check.Place/ip/V4.svg")
+        self.assertEqual(ipv6.label, "IPv6")
+        self.assertEqual(ipv6.url, "")
+        self.assertIn("基础信息：IPv6", ipv6.body)
+        self.assertNotIn("stderr:", ipv6.body)
+        self.assertNotIn("\x1b", ipv6.body)
+
+    @patch("handlers.ip_quality.check_user_permission", return_value=True)
+    @patch("handlers.ip_quality.run_quality_command")
+    @patch("handlers.ip_quality.render_svg_url_to_png")
+    @patch("handlers.ip_quality.crop_report_area")
+    async def test_quality_sends_local_ipv6_jpeg_with_online_ipv4(self, mock_crop, mock_render, mock_cmd, mock_perm):
+        from PIL import Image
+        from handlers.ip_quality import ip_quality_handler
+
+        mock_cmd.return_value = (0, self.MIXED_REPORTS)
+        mock_crop.side_effect = lambda _, jpg_path: Image.new("RGB", (600, 600)).save(jpg_path)
+        update = MagicMock(callback_query=None)
+        update.message.reply_text = AsyncMock()
+        update.message.reply_media_group = AsyncMock()
+        context = MagicMock(args=[])
+
+        await ip_quality_handler(update, context)
+
+        mock_render.assert_called_once()
+        media = update.message.reply_media_group.await_args.kwargs["media"]
+        self.assertEqual(len(media), 2)
+        self.assertIn("V4.svg", media[0].caption)
+        self.assertIn("IPv6", media[1].caption)
+        self.assertIn("本地生成", media[1].caption)
+        from io import BytesIO
+        with Image.open(BytesIO(media[1].media.input_file_content)) as image:
+            self.assertEqual(image.format, "JPEG")
+            self.assertGreater(image.width, 500)
+
+    @patch("bot.run_quality_command")
+    async def test_auto_quality_sends_ipv6_photo_when_only_lite_text_is_available(self, mock_cmd):
+        from bot import VPSChangeIPBot
+
+        mock_cmd.return_value = (0, self.IPV6_LITE)
+        context = MagicMock()
+        context.bot.send_photo = AsyncMock()
+
+        await VPSChangeIPBot().send_auto_quality_report(context, ["123"], {"id": "default"})
+
+        caption = context.bot.send_photo.await_args.kwargs["caption"]
+        self.assertIn("IPv6", caption)
+        self.assertIn("本地生成", caption)
 
     @patch("handlers.ip_quality.check_user_permission")
     @patch("handlers.ip_quality.run_quality_command")
