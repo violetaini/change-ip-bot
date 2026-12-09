@@ -1076,13 +1076,13 @@ class TestQualityDegradation(unittest.IsolatedAsyncioTestCase):
         "stderr: progress output\n"
     )
     MIXED_REPORTS = (
-        "\r------------------------------------------------------------------------\n"
+        "\r########################################################################\n"
         "\r\x1b[1mIP质量体检报告：\x1b[36m192.0.*.*\x1b[0m\n"
         "\r基础信息：IPv4\n"
         "\r========================================================================\n"
         "\r检测次数汇总\n"
         "\r原始报告: https://Report.Check.Place/ip/V4.svg\n"
-        "\r------------------------------------------------------------------------\n"
+        "\r########################################################################\n"
     ) + IPV6_LITE
 
     @patch("handlers.ip_quality.check_user_permission")
@@ -1147,11 +1147,28 @@ class TestQualityDegradation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ipv4.url, "https://Report.Check.Place/ip/V4.svg")
         self.assertEqual(ipv6.label, "IPv6")
         self.assertEqual(ipv6.url, "")
+        self.assertTrue(ipv4.body.startswith("#"))
+        self.assertTrue(ipv6.body.startswith("#"))
         self.assertIn("基础信息：IPv6", ipv6.body)
         self.assertIn("检测次数汇总", ipv6.body)
         self.assertNotIn("\n\n", ipv6.body)
         self.assertNotIn("stderr:", ipv6.body)
-        self.assertNotIn("\x1b", ipv6.body)
+        self.assertIn("\x1b[36m", ipv6.body)
+        self.assertNotIn("\x1b", ipv6.link_or_text())
+
+    def test_quality_text_image_uses_original_ansi_colors_and_background(self):
+        from PIL import Image
+        from handlers.ip_quality import render_quality_text_to_jpg
+
+        body = "\x1b[32mOK\x1b[0m  \x1b[41m    \x1b[0m"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ansi-color.jpg")
+            render_quality_text_to_jpg(body, path)
+            with Image.open(path) as image:
+                self.assertEqual(image.getpixel((0, 0)), (0, 0, 0))
+                colors = {image.getpixel((x, y)) for x in range(14, min(400, image.width)) for y in range(14, 50)}
+        self.assertTrue(any(r < 25 and g > 145 and b < 25 for r, g, b in colors))
+        self.assertTrue(any(r > 145 and g < 25 and b < 25 for r, g, b in colors))
 
     @patch("handlers.ip_quality.check_user_permission", return_value=True)
     @patch("handlers.ip_quality.run_quality_command")

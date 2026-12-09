@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,13 +22,15 @@ from utils.redact import redact_text
 from utils.task_locks import get_task_lock
 
 SVG_URL_RE = re.compile(r'https?://[^\s"\'<>]+\.svg(?:\?[^\s"\'<>]*)?', re.IGNORECASE)
-ANSI_CONTROL_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+ANSI_CONTROL_RE = re.compile(r"(\x1b\[[0-?]*[ -/]*[@-~])")
 REPORT_HEADER_RE = re.compile(
     r"^[ \t]*(?:IP QUALITY CHECK REPORT|IP质量体检报告)"
     r"[ \t]*(?:\(LITE\))?[ \t]*[:：][ \t]*(?P<address>[0-9a-f.*:]+)[ \t]*$",
-    re.IGNORECASE | re.MULTILINE,
+    re.IGNORECASE,
 )
-REPORT_FOOTER_RE = re.compile(r"^={24,}[ \t]*\n[^\n]*", re.MULTILINE)
+REPORT_BORDER_RE = re.compile(r"#{24,}")
+REPORT_FOOTER_RE = re.compile(r"={24,}")
+ANSI_PALETTE = ("#000000", "#bb0000", "#00bb00", "#aa9900", "#0000bb", "#bb00bb", "#00bbbb", "#bbbbbb")
 
 
 @dataclass(frozen=True)
@@ -43,7 +46,7 @@ class QualityReport:
     def link_or_text(self) -> str:
         if self.url:
             return f"已自动降级为报告链接：\n🔗 {self.url}"
-        return f"报告正文：\n{redact_text(self.body)[:3000]}"
+        return f"报告正文：\n{redact_text(ANSI_CONTROL_RE.sub('', self.body))[:3000]}"
 
 
 def run_quality_command(cmd: str, server_config: Optional[Dict[str, Any]] = None) -> tuple[int, str]:
@@ -111,27 +114,33 @@ def extract_svg_url(text: str) -> str:
 
 
 def extract_quality_reports(output: str, explicit_flag: str = "") -> list[QualityReport]:
-    plain = re.sub(r"\r\n|\n\r|\r", "\n", ANSI_CONTROL_RE.sub("", output or ""))
-    headers = list(REPORT_HEADER_RE.finditer(plain))
+    lines = []
+    for raw in re.sub(r"\r\n|\n\r|\r", "\n", output or "").splitlines():
+        visible = ANSI_CONTROL_RE.sub("", raw).rstrip()
+        if visible.strip():
+            lines.append((visible, raw))
+    headers = [
+        (idx, match) for idx, (visible, _) in enumerate(lines)
+        if (match := REPORT_HEADER_RE.fullmatch(visible))
+    ]
     if not headers:
         explicit_label = {"-4": "IPv4", "-6": "IPv6"}.get(explicit_flag)
         labels = ("IPv4", "IPv6")
         return [
             QualityReport(explicit_label or (labels[idx] if idx < len(labels) else f"节点 {idx + 1}"), url)
-            for idx, url in enumerate(extract_svg_urls(plain))
+            for idx, url in enumerate(extract_svg_urls("\n".join(visible for visible, _ in lines)))
         ]
 
     reports = []
-    for idx, header in enumerate(headers):
-        end = headers[idx + 1].start() if idx + 1 < len(headers) else len(plain)
-        section = "\n".join(line.rstrip() for line in plain[header.start():end].splitlines() if line.strip())
-        footer = REPORT_FOOTER_RE.search(section)
-        if footer:
-            body = section[:footer.end()]
-        else:
-            body = "\n".join(line for line in section.splitlines() if not SVG_URL_RE.search(line))
+    starts = [idx - 1 if idx > 0 and REPORT_BORDER_RE.fullmatch(lines[idx - 1][0]) else idx for idx, _ in headers]
+    for (_, header), start, end in zip(headers, starts, starts[1:] + [len(lines)]):
+        section = lines[start:end]
+        footer = next((idx for idx, (visible, _) in enumerate(section) if REPORT_FOOTER_RE.fullmatch(visible)), None)
+        body_lines = section[:footer + 2] if footer is not None else section
+        body = "\n".join(raw for visible, raw in body_lines if not SVG_URL_RE.search(visible))
         label = "IPv6" if ":" in header["address"] else "IPv4"
-        reports.append(QualityReport(label, url=extract_svg_url(section), body=body.strip()))
+        url = extract_svg_url("\n".join(visible for visible, _ in section))
+        reports.append(QualityReport(label, url=url, body=body))
     return reports
 
 
@@ -157,20 +166,83 @@ def _quality_text_font(size: int):
     return ImageFont.load_default()
 
 
+def _terminal_cell_width(char: str) -> int:
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("F", "W") else 1
+
+
+@dataclass
+class _TerminalStyle:
+    foreground: str = ANSI_PALETTE[7]
+    background: str = ANSI_PALETTE[0]
+    bold: bool = False
+    italic: bool = False
+    underline: bool = False
+
+    def apply(self, sequence: str) -> None:
+        if not sequence.endswith("m"):
+            return
+        for part in sequence[2:-1].split(";"):
+            if part and not (part.isascii() and part.isdigit()):
+                continue
+            code = int(part or 0)
+            if code == 0:
+                self.foreground, self.background = ANSI_PALETTE[7], ANSI_PALETTE[0]
+                self.bold = self.italic = self.underline = False
+            elif code in (1, 22):
+                self.bold = code == 1
+            elif code in (3, 23):
+                self.italic = code == 3
+            elif code in (4, 24):
+                self.underline = code == 4
+            elif 30 <= code <= 37 or code == 39:
+                self.foreground = ANSI_PALETTE[7 if code == 39 else code - 30]
+            elif 40 <= code <= 47 or code == 49:
+                self.background = ANSI_PALETTE[0 if code == 49 else code - 40]
+
+
 def render_quality_text_to_jpg(body: str, jpg_path: str) -> None:
-    lines = redact_text(body).expandtabs(4).splitlines()
+    lines = redact_text(body).replace("\t", "    ").splitlines()
     if len(lines) > 180:
-        lines = lines[:179] + ["…"]
-    lines = [line if len(line) <= 160 else line[:159] + "…" for line in lines]
-    font = _quality_text_font(23)
-    padding, line_height = 28, 32
-    width = max(540, int(max((font.getlength(line) for line in lines), default=0)) + 2 * padding + 2)
-    height = len(lines) * line_height + 2 * padding
-    image = Image.new("RGB", (width, height), "#121820")
+        lines = lines[:179] + ["\x1b[0m…"]
+    font = _quality_text_font(36)
+    cell_width = round(font.getlength("0")) or 1
+    padding, line_height = 14, 36
+    visible_widths = [sum(map(_terminal_cell_width, ANSI_CONTROL_RE.sub("", line))) for line in lines]
+    columns = max(74, min(max(visible_widths, default=0), 160))
+    image = Image.new("RGB", (columns * cell_width + 2 * padding, len(lines) * line_height + 2 * padding), ANSI_PALETTE[0])
     draw = ImageDraw.Draw(image)
-    for idx, line in enumerate(lines):
-        draw.text((padding, padding + idx * line_height), line, fill="#90dded" if idx == 0 else "#e8edf5", font=font)
-    image.save(jpg_path, format="JPEG", quality=93)
+    style = _TerminalStyle()
+    for row, line in enumerate(lines):
+        y = padding + row * line_height
+        column = 0
+        for index, fragment in enumerate(ANSI_CONTROL_RE.split(line)):
+            if index % 2:
+                style.apply(fragment)
+                continue
+            for char in fragment:
+                width = _terminal_cell_width(char)
+                if column + width <= columns:
+                    x = padding + column * cell_width
+                    next_x = x + width * cell_width
+                    if width and style.background != ANSI_PALETTE[0]:
+                        draw.rectangle((x, y, next_x - 1, y + line_height - 1), fill=style.background)
+                    if char != " ":
+                        if style.italic and width:
+                            mask = Image.new("L", (width * cell_width, line_height))
+                            ImageDraw.Draw(mask).text((0, line_height // 2), char, fill=255, font=font,
+                                                      anchor="lm", stroke_width=int(style.bold))
+                            mask = mask.transform(mask.size, Image.Transform.AFFINE, (1, 0.18, -3, 0, 1, 0),
+                                                  resample=Image.Resampling.BICUBIC)
+                            image.paste(style.foreground, (x, y), mask)
+                        else:
+                            draw.text((x, y + line_height // 2), char, fill=style.foreground, font=font,
+                                      anchor="lm", stroke_width=int(style.bold))
+                    if width and style.underline:
+                        draw.line((x, y + line_height - 3, next_x - 1, y + line_height - 3), fill=style.foreground)
+                column += width
+    image.save(jpg_path, format="JPEG", quality=95, subsampling=0)
 
 
 def render_quality_report(report: QualityReport, jpg_path: str) -> None:
