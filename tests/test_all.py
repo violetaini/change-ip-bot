@@ -1142,12 +1142,14 @@ class TestQualityDegradation(unittest.IsolatedAsyncioTestCase):
     def test_extract_quality_reports_keeps_unlinked_ipv6_and_excludes_progress(self):
         from handlers.ip_quality import extract_quality_reports
 
-        ipv4, ipv6 = extract_quality_reports(self.MIXED_REPORTS)
+        ipv4, ipv6 = extract_quality_reports(self.MIXED_REPORTS.replace("\r", "\n"))
         self.assertEqual(ipv4.label, "IPv4")
         self.assertEqual(ipv4.url, "https://Report.Check.Place/ip/V4.svg")
         self.assertEqual(ipv6.label, "IPv6")
         self.assertEqual(ipv6.url, "")
         self.assertIn("基础信息：IPv6", ipv6.body)
+        self.assertIn("检测次数汇总", ipv6.body)
+        self.assertNotIn("\n\n", ipv6.body)
         self.assertNotIn("stderr:", ipv6.body)
         self.assertNotIn("\x1b", ipv6.body)
 

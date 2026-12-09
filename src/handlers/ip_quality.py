@@ -124,7 +124,7 @@ def extract_quality_reports(output: str, explicit_flag: str = "") -> list[Qualit
     reports = []
     for idx, header in enumerate(headers):
         end = headers[idx + 1].start() if idx + 1 < len(headers) else len(plain)
-        section = plain[header.start():end]
+        section = "\n".join(line.rstrip() for line in plain[header.start():end].splitlines() if line.strip())
         footer = REPORT_FOOTER_RE.search(section)
         if footer:
             body = section[:footer.end()]
