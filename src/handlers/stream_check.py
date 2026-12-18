@@ -386,7 +386,9 @@ def _format_service_line(name: str, result: str) -> str:
 
 
 def _block_counts(blocks: list[tuple[str, list[tuple[str, str]]]]) -> str:
-    counts = {"✅": 0, "❌": 0, "⚠️": 0}
+    # ❌ services are hidden as not-offered here, so they are not counted
+    # either -- the header only summarises unlocked / failed checks.
+    counts = {"✅": 0, "⚠️": 0}
     for _title, results in blocks:
         for name, result in results:
             icon, _detail = _compact_result(name, result)
@@ -403,8 +405,7 @@ def _format_result_blocks(blocks: list[tuple[str, list[tuple[str, str]]]], limit
         if shown >= limit:
             break
         # Hide services that do not offer service here (❌ No/Unsupport,
-        # e.g. Dazn/HotStar in Hong Kong); the per-stack ❌ count in the
-        # header still shows how many were not unlocked.
+        # e.g. Dazn/HotStar in Hong Kong).
         visible = [(n, r) for n, r in results if _compact_result(n, r)[0] != "❌"]
         if not visible:
             continue
