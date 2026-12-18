@@ -3531,6 +3531,13 @@ class TestDailyBrief(unittest.TestCase):
         public_names = {c.command for c in public_cmds}
         self.assertFalse({"brief", "brief_on", "brief_off", "brief_time"} & public_names)
 
+    def test_brief_caption_fits_telegram_limit(self):
+        from handlers.daily_brief import build_brief_caption
+        stream = "🎬 流媒体解锁检测（双栈）\n" + "✅ Disney+ · HK\n" * 80 + "🔹 YouTube CDN · HKG\n" * 20
+        caption = build_brief_caption("📰 每日简报 · 12月18日 周五 08:00", stream, [])
+        self.assertLessEqual(len(caption), 1024)
+        self.assertTrue(caption.startswith("📰 每日简报"))
+
     def test_brief_header(self):
         from datetime import datetime
         from zoneinfo import ZoneInfo

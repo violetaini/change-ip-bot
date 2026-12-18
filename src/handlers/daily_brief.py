@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from zoneinfo import ZoneInfo
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 
 from config import config, is_multi_server_mode, DEFAULT_QUALITY_CMD, DEFAULT_STREAM_CMD
 from handlers.ip_quality import extract_quality_reports, render_quality_report, run_quality_command
@@ -91,41 +91,26 @@ async def _send_to_all(bot, chat_ids: list[int], send) -> None:
             logger.warning(f"每日简报发送到 {chat_id} 失败: {e}")
 
 
-async def _send_quality_images(bot, chat_ids: list[int], cfg: Dict[str, Any], server_cfg) -> None:
+async def _collect_quality_images(cfg: Dict[str, Any], server_cfg, tmp_dir: str) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """跑 IP 质量检测并渲染图片，返回 ([(label, jpg_path, source_note)], [失败说明])。"""
     sid = cfg.get("id", "default")
     async with get_task_lock("quality", sid):
         cmd = str(cfg.get("ip_quality_cmd") or DEFAULT_QUALITY_CMD).strip()
         return_code, output = await asyncio.to_thread(run_quality_command, cmd, server_config=server_cfg)
     reports = extract_quality_reports(output)
     if not reports:
-        text = f"📈 IP 质量检测完成，但未识别到报告（返回码 {return_code}）。"
-        await _send_to_all(bot, chat_ids, lambda cid: bot.send_message(chat_id=cid, text=text))
-        return
-
-    tmp_dir = tempfile.mkdtemp(prefix="daily_brief_quality_")
-    try:
-        prefix = f"【{cfg.get('name', sid)}】" if is_multi_server_mode() else ""
-        for idx, report in enumerate(reports):
-            jpg_path = str(Path(tmp_dir) / f"report_{idx}.jpg")
-            try:
-                await asyncio.to_thread(render_quality_report, report, jpg_path)
-            except Exception as render_err:
-                logger.warning(f"每日简报【{report.label}】IP质量图片渲染失败: {render_err}")
-                text = f"{prefix}【{report.label}】IP 质量报告图片渲染失败，{report.link_or_text()}"
-                await _send_to_all(bot, chat_ids, lambda cid, t=text: bot.send_message(chat_id=cid, text=t))
-                continue
-
-            async def _send_photo(cid, path=jpg_path, label=report.label, note=report.source_note):
-                with open(path, "rb") as f:
-                    await bot.send_photo(
-                        chat_id=cid,
-                        photo=f,
-                        caption=f"{prefix}【{label}】IP 质量检测报告\n{note}",
-                    )
-
-            await _send_to_all(bot, chat_ids, _send_photo)
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return [], [f"📈 IP 质量检测完成，但未识别到报告（返回码 {return_code}）。"]
+    images: list[tuple[str, str, str]] = []
+    failures: list[str] = []
+    for idx, report in enumerate(reports):
+        jpg_path = str(Path(tmp_dir) / f"report_{idx}.jpg")
+        try:
+            await asyncio.to_thread(render_quality_report, report, jpg_path)
+            images.append((report.label, jpg_path, report.source_note))
+        except Exception as render_err:
+            logger.warning(f"每日简报【{report.label}】IP质量图片渲染失败: {render_err}")
+            failures.append(f"【{report.label}】IP 质量报告图片渲染失败，{report.link_or_text()}")
+    return images, failures
 
 
 async def _resolve_stream_input(cfg: Dict[str, Any], server_cfg) -> str:
@@ -142,7 +127,7 @@ async def _resolve_stream_input(cfg: Dict[str, Any], server_cfg) -> str:
     return str(cfg.get("stream_check_input", "2")).strip()
 
 
-async def _send_stream_brief(bot, chat_ids: list[int], cfg: Dict[str, Any], server_cfg) -> None:
+async def _collect_stream_brief(cfg: Dict[str, Any], server_cfg) -> str:
     sid = cfg.get("id", "default")
     auto_input = await _resolve_stream_input(cfg, server_cfg)
     cmd = str(cfg.get("stream_check_cmd") or DEFAULT_STREAM_CMD).strip()
@@ -155,35 +140,88 @@ async def _send_stream_brief(bot, chat_ids: list[int], cfg: Dict[str, Any], serv
             run_stream_command, cmd, auto_input, timeout, server_cfg
         )
     prefix = f"【{cfg.get('name', sid)}】" if is_multi_server_mode() else ""
-    text = prefix + build_stream_summary(return_code, output, elapsed)
-    await _send_to_all(
-        bot, chat_ids,
-        lambda cid: bot.send_message(chat_id=cid, text=text, reply_markup=brief_keyboard()),
-    )
+    return prefix + build_stream_summary(return_code, output, elapsed)
+
+
+def build_brief_caption(header: str, stream_text: str, failures: list[str], limit: int = 1024) -> str:
+    """把标题 + 流媒体简报拼成图片说明（Telegram caption 上限 1024 字）。"""
+    parts = [header, "", stream_text]
+    if failures:
+        parts.extend(["", *failures])
+    caption = "\n".join(parts)
+    if len(caption) <= limit:
+        return caption
+    # 超长时先去掉 🔹 信息类行，再截断
+    lines = [line for line in caption.splitlines() if not line.startswith("🔹")]
+    caption = "\n".join(lines)
+    if len(caption) > limit:
+        caption = caption[: limit - 1].rstrip() + "…"
+    return caption
 
 
 async def generate_and_send_brief(bot, chat_ids: list[int], server_cfg=None) -> None:
-    """生成一份简报并发送给指定管理员私聊：标题 + IP质量图片 + 流媒体简报。"""
+    """生成一份简报并发送给指定管理员：IP质量图片 + 流媒体简报整合在一条消息内。"""
     if not chat_ids:
         logger.warning("每日简报无管理员接收者，跳过")
         return
     cfg = server_cfg if server_cfg is not None else config
     header = brief_header(str(cfg.get("name") or ""))
-    await _send_to_all(bot, chat_ids, lambda cid: bot.send_message(chat_id=cid, text=header))
-
+    tmp_dir = tempfile.mkdtemp(prefix="daily_brief_")
     try:
-        await _send_quality_images(bot, chat_ids, cfg, server_cfg)
-    except Exception as e:
-        logger.exception(f"每日简报 IP 质量部分失败: {e}")
-        text = f"📈 IP 质量检测失败：{redact_text(str(e))}"
-        await _send_to_all(bot, chat_ids, lambda cid: bot.send_message(chat_id=cid, text=text))
+        failures: list[str] = []
+        try:
+            images, quality_failures = await _collect_quality_images(cfg, server_cfg, tmp_dir)
+            failures.extend(quality_failures)
+        except Exception as e:
+            logger.exception(f"每日简报 IP 质量部分失败: {e}")
+            images = []
+            failures.append(f"📈 IP 质量检测失败：{redact_text(str(e))}")
 
-    try:
-        await _send_stream_brief(bot, chat_ids, cfg, server_cfg)
-    except Exception as e:
-        logger.exception(f"每日简报流媒体部分失败: {e}")
-        text = f"🎬 流媒体检测失败：{redact_text(str(e))}"
-        await _send_to_all(
-            bot, chat_ids,
-            lambda cid: bot.send_message(chat_id=cid, text=text, reply_markup=brief_keyboard()),
-        )
+        try:
+            stream_text = await _collect_stream_brief(cfg, server_cfg)
+        except Exception as e:
+            logger.exception(f"每日简报流媒体部分失败: {e}")
+            stream_text = f"🎬 流媒体检测失败：{redact_text(str(e))}"
+
+        caption = build_brief_caption(header, stream_text, failures)
+        prefix = f"【{cfg.get('name', cfg.get('id', 'default'))}】" if is_multi_server_mode() else ""
+
+        if not images:
+            await _send_to_all(
+                bot, chat_ids,
+                lambda cid: bot.send_message(chat_id=cid, text=caption, reply_markup=brief_keyboard()),
+            )
+            return
+
+        if len(images) == 1:
+            _label, jpg_path, _note = images[0]
+
+            async def _send_single(cid):
+                with open(jpg_path, "rb") as f:
+                    await bot.send_photo(chat_id=cid, photo=f, caption=caption, reply_markup=brief_keyboard())
+
+            await _send_to_all(bot, chat_ids, _send_single)
+            return
+
+        async def _send_group(cid):
+            files = []
+            try:
+                media = []
+                for idx, (label, jpg_path, note) in enumerate(images):
+                    f = open(jpg_path, "rb")
+                    files.append(f)
+                    media.append(InputMediaPhoto(
+                        media=f,
+                        caption=caption if idx == 0 else f"{prefix}【{label}】IP 质量检测报告\n{note}",
+                    ))
+                await bot.send_media_group(chat_id=cid, media=media)
+            finally:
+                for f in files:
+                    try:
+                        f.close()
+                    except Exception:
+                        pass
+
+        await _send_to_all(bot, chat_ids, _send_group)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
