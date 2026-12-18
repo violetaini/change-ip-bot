@@ -1459,6 +1459,54 @@ class TestStreamCheckDualStack(unittest.TestCase):
         self.assertIn("【IPv4 解锁结果】", summary)
         self.assertNotIn("【IPv6 解锁结果】", summary)
 
+    def test_regional_block_results_not_swallowed(self):
+        # Regression: regional (Hong Kong) services used to vanish from the
+        # summary -- Now E/HOY TV/NBA TV were not in the parser whitelist, and
+        # Viu.TV/MyTVSuper were deduped against global Viu.com/TVBAnywhere+.
+        from handlers.stream_check import build_stream_summary
+        sample_output = (
+            " ** 正在测试IPv4解锁情况 \n"
+            " ** 您的网络为: AS4760 HKTIMS-AP (218.103.206.0/24)\n"
+            "============[ Multination ]============\n"
+            "Netflix: Yes (Region: HK)\n"
+            "TVBAnywhere+: Serviced by MyTvSuper (Region: HK)\n"
+            "Viu.com: Yes (Region: HK)\n"
+            "=======================================\n"
+            "=============[ Hong Kong ]=============\n"
+            "Now E: Failed (Unexpected Result: )\n"
+            "Viu.TV: Yes\n"
+            "MyTVSuper: Yes\n"
+            "HBO Max: No\n"
+            "HOY TV: Yes\n"
+            "Bahamut Anime: Yes (Region: HK/MO)\n"
+            "NBA TV: Yes\n"
+            "=======================================\n"
+            " ** 正在测试IPv6解锁情况 \n"
+            " ** 您的网络为: AS4760 HKTIMS-AP (2404:c804::/32)\n"
+            "============[ Multination ]============\n"
+            "Netflix: Yes (Region: HK)\n"
+            "=======================================\n"
+            "=============[ Hong Kong ]=============\n"
+            "HBO Max: No\n"
+            "HOY TV: Yes\n"
+            "=======================================\n"
+        )
+        summary = build_stream_summary(0, sample_output, 13.0)
+        self.assertIn("[Multination]", summary)
+        self.assertIn("[Hong Kong]", summary)
+        for expected in (
+            "- Viu.com: Yes (Region: HK)",
+            "- Now E: Failed (Unexpected Result: )",
+            "- Viu.TV: Yes",
+            "- MyTVSuper: Yes",
+            "- HOY TV: Yes",
+            "- Bahamut Anime: Yes (Region: HK/MO)",
+            "- NBA TV: Yes",
+        ):
+            self.assertIn(expected, summary)
+        # Regional block comes after the global block within IPv4.
+        self.assertLess(summary.index("[Multination]"), summary.index("[Hong Kong]"))
+
     def test_parse_country_code_from_response(self):
         from handlers.stream_check import parse_country_code_from_response
         jsonp_sample = 'getgeoip({"region":"Kwai Tsing District","country":"Hong Kong","country_code":"HK","ip":"2403:18c0:5:301::1"});\n'

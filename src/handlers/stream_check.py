@@ -219,16 +219,114 @@ def split_sections_by_ip_version(lines: list[str]) -> dict[str, dict]:
     return sections
 
 
+BLOCK_HEADER_RE = re.compile(r"^={3,}\[\s*(.+?)\s*\]={3,}$")
+SUB_BLOCK_HEADER_RE = re.compile(r"^-{2,}\s*([A-Za-z][A-Za-z ]*?)\s*-{2,}$")
+
+# Lines that look like "Name: value" but are script banner/metadata, not services.
+NON_SERVICE_NAME_KEYWORDS = (
+    "您的网络为",
+    "your network provider",
+    "test starts at",
+    "测试时间",
+    "项目地址",
+    "github repository",
+    "supporting os",
+    "商家",
+    "本次测试",
+    "testing done",
+    "thanks for using",
+    "感谢使用",
+)
+
+
+def parse_result_blocks(lines: list[str]) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Parse script output into ordered (block title, [(service, result)]) groups.
+
+    The upstream script prints a "[ Multination ]" block followed by a regional
+    block (e.g. "[ Hong Kong ]"). Keeping the blocks separate matters: a
+    whitelist + global name dedupe used to swallow regional services (Now E,
+    HOY TV, NBA TV were not whitelisted at all, and Hong Kong's Viu.TV /
+    MyTVSuper were dropped as duplicates of the global Viu.com / TVBAnywhere+).
+    Collecting every "Name: result" line per block avoids both failure modes
+    and keeps working when upstream adds services.
+    """
+    blocks: list[tuple[str, list[tuple[str, str]]]] = []
+    current_title = ""
+    current: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def flush():
+        if current:
+            blocks.append((current_title, list(current)))
+
+    for line in lines:
+        stripped = strip_ansi(line).strip()
+        if not stripped:
+            continue
+
+        header_match = BLOCK_HEADER_RE.match(stripped) or SUB_BLOCK_HEADER_RE.match(stripped)
+        if header_match:
+            flush()
+            current_title = header_match.group(1).strip()
+            current = []
+            seen = set()
+            continue
+
+        if is_noise_line(stripped):
+            continue
+
+        # Split "Name: result"; names may contain a colon themselves (J:com).
+        parts = re.split(r"[:：]", stripped, maxsplit=1)
+        if len(parts) != 2:
+            continue
+        name, result = parts[0].strip(), parts[1].strip()
+        if len(name) <= 2 and ("：" in result or ":" in result):
+            sub = re.split(r"[:：]", result, maxsplit=1)
+            if len(sub) == 2 and sub[1].strip():
+                name, result = f"{name}:{sub[0].strip()}", sub[1].strip()
+        if not name or not result or len(name) > 60 or "=" in name:
+            continue
+        if any(keyword in name.lower() for keyword in NON_SERVICE_NAME_KEYWORDS):
+            continue
+        if name.lower() == "jq" or result.lower().startswith("parse error"):
+            continue
+
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        current.append((name, normalize_result(result)))
+
+    flush()
+    return blocks
+
+
+def _format_result_blocks(blocks: list[tuple[str, list[tuple[str, str]]]], limit: int = 45) -> list[str]:
+    rendered: list[str] = []
+    shown = 0
+    for title, results in blocks:
+        if shown >= limit:
+            break
+        if title:
+            rendered.append(f"[{title}]")
+        for name, result in results:
+            if shown >= limit:
+                break
+            rendered.append(f"- {name}: {result}")
+            shown += 1
+    return rendered
+
+
 def build_stream_summary(return_code: int, output: str, elapsed: float) -> str:
     redacted = redact_text(strip_ansi(output))
     lines = [line.strip() for line in redacted.splitlines() if line.strip()]
     sections = split_sections_by_ip_version(lines)
 
-    v4_results = find_service_results(sections["v4"]["lines"]) if sections["v4"]["lines"] else []
-    v6_results = find_service_results(sections["v6"]["lines"]) if sections["v6"]["lines"] else []
+    v4_blocks = parse_result_blocks(sections["v4"]["lines"]) if sections["v4"]["lines"] else []
+    v6_blocks = parse_result_blocks(sections["v6"]["lines"]) if sections["v6"]["lines"] else []
 
-    is_dual_stack = bool(v4_results and v6_results)
-    stack_tag = "双栈" if is_dual_stack else ("单栈 IPv4" if v4_results else ("单栈 IPv6" if v6_results else ""))
+    is_dual_stack = bool(v4_blocks and v6_blocks)
+    stack_tag = "双栈" if is_dual_stack else ("单栈 IPv4" if v4_blocks else ("单栈 IPv6" if v6_blocks else ""))
 
     header = [
         f"流媒体检测简报 ({stack_tag})" if stack_tag else "流媒体检测简报",
@@ -237,17 +335,17 @@ def build_stream_summary(return_code: int, output: str, elapsed: float) -> str:
     ]
 
     body = []
-    if v4_results:
+    if v4_blocks:
         v4_info = f" ({sections['v4']['network']})" if sections['v4']['network'] else ""
         body.append(f"\n🌐【IPv4 解锁结果】{v4_info}")
-        body.extend(f"- {name}: {result}" for name, result in v4_results[:18])
+        body.extend(_format_result_blocks(v4_blocks))
 
-    if v6_results:
+    if v6_blocks:
         v6_info = f" ({sections['v6']['network']})" if sections['v6']['network'] else ""
         body.append(f"\n🌐【IPv6 解锁结果】{v6_info}")
-        body.extend(f"- {name}: {result}" for name, result in v6_results[:18])
+        body.extend(_format_result_blocks(v6_blocks))
 
-    if not v4_results and not v6_results:
+    if not v4_blocks and not v6_blocks:
         # Fallback to general parsing if headers were not matched
         general_results = find_service_results(lines)
         if general_results:
