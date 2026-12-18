@@ -1471,6 +1471,7 @@ class TestStreamCheckDualStack(unittest.TestCase):
             "Netflix: Yes (Region: HK)\n"
             "TVBAnywhere+: Serviced by MyTvSuper (Region: HK)\n"
             "Viu.com: Yes (Region: HK)\n"
+            "YouTube CDN: NCHKGA in Aalborg\n"
             "=======================================\n"
             "=============[ Hong Kong ]=============\n"
             "Now E: Failed (Unexpected Result: )\n"
@@ -1504,6 +1505,9 @@ class TestStreamCheckDualStack(unittest.TestCase):
             "✅ NBA TV",
         ):
             self.assertIn(expected, summary)
+        # Upstream mis-parses the GGC node nchkga-as as Aalborg; real code HKG.
+        self.assertIn("🔹 YouTube CDN · HKG", summary)
+        self.assertNotIn("Aalborg", summary)
         # Now E shut down in 2025; its always-Failed line is hidden.
         self.assertNotIn("Now E", summary)
         # Not-offered services (❌) are hidden, count stays in the header.

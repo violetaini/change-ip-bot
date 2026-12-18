@@ -355,6 +355,22 @@ def _compact_result(name: str, result: str) -> tuple[str, str]:
         detail = detail.strip(" ()")
         return "⚠️", detail or "检测失败"
 
+    # YouTube CDN: upstream mis-parses GGC node names like "nchkga-as"
+    # (nc + HKG + a) -- it looks up "as" in its IATA table and reports
+    # Aalborg. The real location code is embedded in the node name, so
+    # derive it from there instead of trusting the printed city.
+    if name.lower() == "youtube cdn":
+        node_match = re.search(r"\(([a-z0-9-]+)\)\s*$", text, re.IGNORECASE)
+        # Printed as "NCHKGA in Aalborg" (node id stripped upstream) or
+        # "Hong Kong (hkg12s15)"; either token embeds the location code.
+        node = node_match.group(1).lower() if node_match else text.split()[0].lower()
+        code_match = (
+            re.match(r"^[a-z]{2}([a-z]{3})[a-z](?:-|$)", node)
+            or re.match(r"^([a-z]{3})\d", node)
+        )
+        if code_match:
+            return "🔹", code_match.group(1).upper()
+
     # Informational lines (CDN location, currency, region, ...): keep them
     # short -- drop parenthetical node ids, keep the place after "in".
     detail = re.sub(r"\s*\([^)]*\)\s*$", "", text).strip()
