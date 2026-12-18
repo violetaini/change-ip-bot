@@ -275,6 +275,13 @@ def parse_result_blocks(lines: list[str]) -> list[tuple[str, list[tuple[str, str
         if is_noise_line(stripped):
             continue
 
+        # Upstream stderr noise merged into the capture (e.g. a test feeding
+        # non-JSON to jq: "jq: parse error: Invalid numeric literal ...").
+        # Filter before the J:com colon handling below, which would otherwise
+        # rename it to "jq:parse error" and slip past the name check.
+        if re.match(r"^(jq|curl|wget|bash|sh):\s", stripped, re.IGNORECASE) or "parse error" in stripped.lower():
+            continue
+
         # Split "Name: result"; names may contain a colon themselves (J:com).
         parts = re.split(r"[:：]", stripped, maxsplit=1)
         if len(parts) != 2:
@@ -301,18 +308,84 @@ def parse_result_blocks(lines: list[str]) -> list[tuple[str, list[tuple[str, str
     return blocks
 
 
+BLOCK_TITLE_LABELS = {
+    "multination": "🌍 跨国平台",
+    "hong kong": "🇭🇰 香港平台",
+    "taiwan": "🇹🇼 台湾平台",
+    "japan": "🇯🇵 日本平台",
+    "north america": "🇺🇸 北美平台",
+    "south america": "🌎 南美平台",
+    "europe": "🇪🇺 欧洲平台",
+    "oceania": "🇦🇺 大洋洲平台",
+    "korean": "🇰🇷 韩国平台",
+    "southeastasia": "🌏 东南亚平台",
+    "africa": "🌍 非洲平台",
+    "sport": "🏟 体育平台",
+    "ai": "🤖 AI 平台",
+}
+
+
+def _compact_result(name: str, result: str) -> tuple[str, str]:
+    """Return (status icon, short detail) for one upstream result line."""
+    text = result.strip()
+    lowered = text.lower()
+    region_match = re.search(r"\(\s*(?:Region|Country):\s*([^)]+)\)", text, re.IGNORECASE)
+    region = region_match.group(1).strip() if region_match else ""
+
+    if lowered.startswith("serviced by"):
+        provider = re.sub(r"^serviced by\s+", "", text, flags=re.IGNORECASE)
+        provider = re.sub(r"\s*\([^)]*\)\s*$", "", provider).strip()
+        return "✅", " · ".join(part for part in (provider, region) if part)
+    if lowered.startswith(("yes", "available", "unlocked")):
+        return "✅", region
+    if lowered.startswith(("no", "unsupport", "not available", "blocked", "restricted")):
+        return "❌", region
+    if lowered.startswith("failed"):
+        if "network connection" in lowered:
+            return "⚠️", "网络失败"
+        detail = re.sub(r"^failed\s*\(?\s*(unexpected result:?\s*)?", "", text, flags=re.IGNORECASE)
+        detail = detail.strip(" ()")
+        return "⚠️", detail or "检测失败"
+
+    # Informational lines (CDN location, currency, region, ...): keep them
+    # short -- drop parenthetical node ids, keep the place after "in".
+    detail = re.sub(r"\s*\([^)]*\)\s*$", "", text).strip()
+    in_match = re.search(r"\bin\s+(.+)$", detail, re.IGNORECASE)
+    if in_match and "cdn" in name.lower():
+        detail = in_match.group(1).strip()
+    return "🔹", detail
+
+
+def _format_service_line(name: str, result: str) -> str:
+    icon, detail = _compact_result(name, result)
+    return f"{icon} {name}" + (f" · {detail}" if detail else "")
+
+
+def _block_counts(blocks: list[tuple[str, list[tuple[str, str]]]]) -> str:
+    counts = {"✅": 0, "❌": 0, "⚠️": 0}
+    for _title, results in blocks:
+        for name, result in results:
+            icon, _detail = _compact_result(name, result)
+            if icon in counts:
+                counts[icon] += 1
+    parts = [f"{icon} {count}" for icon, count in counts.items() if count]
+    return "  ".join(parts)
+
+
 def _format_result_blocks(blocks: list[tuple[str, list[tuple[str, str]]]], limit: int = 45) -> list[str]:
     rendered: list[str] = []
     shown = 0
     for title, results in blocks:
         if shown >= limit:
             break
+        if rendered:
+            rendered.append("")
         if title:
-            rendered.append(f"[{title}]")
+            rendered.append(BLOCK_TITLE_LABELS.get(title.strip().lower(), f"📌 {title}"))
         for name, result in results:
             if shown >= limit:
                 break
-            rendered.append(f"- {name}: {result}")
+            rendered.append(_format_service_line(name, result))
             shown += 1
     return rendered
 
@@ -329,28 +402,29 @@ def build_stream_summary(return_code: int, output: str, elapsed: float) -> str:
     stack_tag = "双栈" if is_dual_stack else ("单栈 IPv4" if v4_blocks else ("单栈 IPv6" if v6_blocks else ""))
 
     header = [
-        f"流媒体检测简报 ({stack_tag})" if stack_tag else "流媒体检测简报",
-        f"脚本返回码: {return_code}",
-        f"耗时: {elapsed:.0f} 秒",
+        f"🎬 流媒体解锁检测" + (f"（{stack_tag}）" if stack_tag else ""),
+        f"⏱ {elapsed:.0f} 秒" + (f" · 返回码 {return_code}" if return_code else ""),
     ]
 
     body = []
-    if v4_blocks:
-        v4_info = f" ({sections['v4']['network']})" if sections['v4']['network'] else ""
-        body.append(f"\n🌐【IPv4 解锁结果】{v4_info}")
-        body.extend(_format_result_blocks(v4_blocks))
-
-    if v6_blocks:
-        v6_info = f" ({sections['v6']['network']})" if sections['v6']['network'] else ""
-        body.append(f"\n🌐【IPv6 解锁结果】{v6_info}")
-        body.extend(_format_result_blocks(v6_blocks))
+    for label, blocks, section in (
+        ("IPv4", v4_blocks, sections["v4"]),
+        ("IPv6", v6_blocks, sections["v6"]),
+    ):
+        if not blocks:
+            continue
+        counts = _block_counts(blocks)
+        body.append(f"\n🌐 {label}" + (f" · {counts}" if counts else ""))
+        if section["network"]:
+            body.append(section["network"])
+        body.extend(_format_result_blocks(blocks))
 
     if not v4_blocks and not v6_blocks:
         # Fallback to general parsing if headers were not matched
         general_results = find_service_results(lines)
         if general_results:
             body.append("\n重点结果:")
-            body.extend(f"- {name}: {result}" for name, result in general_results[:18])
+            body.extend(_format_service_line(name, result) for name, result in general_results[:18])
         else:
             relevant = extract_relevant_lines(lines)
             body.append("\n未能结构化提取重点服务，以下是有效输出摘录:")

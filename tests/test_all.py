@@ -1441,11 +1441,11 @@ class TestStreamCheckDualStack(unittest.TestCase):
         )
         summary = build_stream_summary(0, sample_output, 18.5)
         self.assertIn("双栈", summary)
-        self.assertIn("【IPv4 解锁结果】", summary)
+        self.assertIn("🌐 IPv4", summary)
         self.assertIn("218.103.206.0/24", summary)
-        self.assertIn("【IPv6 解锁结果】", summary)
+        self.assertIn("🌐 IPv6", summary)
         self.assertIn("2404:c804::/32", summary)
-        self.assertIn("Netflix: Yes (Region: HK)", summary)
+        self.assertIn("✅ Netflix · HK", summary)
 
     def test_single_stack_v4_summary(self):
         from handlers.stream_check import build_stream_summary
@@ -1456,8 +1456,8 @@ class TestStreamCheckDualStack(unittest.TestCase):
         )
         summary = build_stream_summary(0, sample_output, 10.0)
         self.assertIn("单栈 IPv4", summary)
-        self.assertIn("【IPv4 解锁结果】", summary)
-        self.assertNotIn("【IPv6 解锁结果】", summary)
+        self.assertIn("🌐 IPv4", summary)
+        self.assertNotIn("🌐 IPv6", summary)
 
     def test_regional_block_results_not_swallowed(self):
         # Regression: regional (Hong Kong) services used to vanish from the
@@ -1489,23 +1489,27 @@ class TestStreamCheckDualStack(unittest.TestCase):
             "=============[ Hong Kong ]=============\n"
             "HBO Max: No\n"
             "HOY TV: Yes\n"
+            "jq: parse error: Invalid numeric literal at line 1, column 10\n"
             "=======================================\n"
         )
         summary = build_stream_summary(0, sample_output, 13.0)
-        self.assertIn("[Multination]", summary)
-        self.assertIn("[Hong Kong]", summary)
+        self.assertIn("🌍 跨国平台", summary)
+        self.assertIn("🇭🇰 香港平台", summary)
         for expected in (
-            "- Viu.com: Yes (Region: HK)",
-            "- Now E: Failed (Unexpected Result: )",
-            "- Viu.TV: Yes",
-            "- MyTVSuper: Yes",
-            "- HOY TV: Yes",
-            "- Bahamut Anime: Yes (Region: HK/MO)",
-            "- NBA TV: Yes",
+            "✅ Viu.com · HK",
+            "⚠️ Now E · 检测失败",
+            "✅ Viu.TV",
+            "✅ MyTVSuper",
+            "✅ HOY TV",
+            "✅ Bahamut Anime · HK/MO",
+            "✅ NBA TV",
         ):
             self.assertIn(expected, summary)
+        # Upstream stderr noise must not leak into the summary.
+        self.assertNotIn("jq", summary)
+        self.assertNotIn("parse error", summary)
         # Regional block comes after the global block within IPv4.
-        self.assertLess(summary.index("[Multination]"), summary.index("[Hong Kong]"))
+        self.assertLess(summary.index("🌍 跨国平台"), summary.index("🇭🇰 香港平台"))
 
     def test_parse_country_code_from_response(self):
         from handlers.stream_check import parse_country_code_from_response
