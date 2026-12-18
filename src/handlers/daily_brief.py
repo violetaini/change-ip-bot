@@ -183,45 +183,48 @@ async def generate_and_send_brief(bot, chat_ids: list[int], server_cfg=None) -> 
             logger.exception(f"每日简报流媒体部分失败: {e}")
             stream_text = f"🎬 流媒体检测失败：{redact_text(str(e))}"
 
-        caption = build_brief_caption(header, stream_text, failures)
+        # 与 /quality 相同的呈现：图片相册 + 紧随其后的文字消息。
+        # 相册 caption 在部分客户端不显示，长简报放 caption 不可靠。
+        text = build_brief_caption(header, stream_text, failures, limit=4096)
         prefix = f"【{cfg.get('name', cfg.get('id', 'default'))}】" if is_multi_server_mode() else ""
 
-        if not images:
-            await _send_to_all(
-                bot, chat_ids,
-                lambda cid: bot.send_message(chat_id=cid, text=caption, reply_markup=brief_keyboard()),
-            )
-            return
+        if images:
+            if len(images) == 1:
+                label, jpg_path, note = images[0]
 
-        if len(images) == 1:
-            _label, jpg_path, _note = images[0]
+                async def _send_single(cid):
+                    with open(jpg_path, "rb") as f:
+                        await bot.send_photo(
+                            chat_id=cid, photo=f,
+                            caption=f"{prefix}【{label}】IP 质量检测报告\n{note}",
+                        )
 
-            async def _send_single(cid):
-                with open(jpg_path, "rb") as f:
-                    await bot.send_photo(chat_id=cid, photo=f, caption=caption, reply_markup=brief_keyboard())
-
-            await _send_to_all(bot, chat_ids, _send_single)
-            return
-
-        async def _send_group(cid):
-            files = []
-            try:
-                media = []
-                for idx, (label, jpg_path, note) in enumerate(images):
-                    f = open(jpg_path, "rb")
-                    files.append(f)
-                    media.append(InputMediaPhoto(
-                        media=f,
-                        caption=caption if idx == 0 else f"{prefix}【{label}】IP 质量检测报告\n{note}",
-                    ))
-                await bot.send_media_group(chat_id=cid, media=media)
-            finally:
-                for f in files:
+                await _send_to_all(bot, chat_ids, _send_single)
+            else:
+                async def _send_group(cid):
+                    files = []
                     try:
-                        f.close()
-                    except Exception:
-                        pass
+                        media = []
+                        for label, jpg_path, note in images:
+                            f = open(jpg_path, "rb")
+                            files.append(f)
+                            media.append(InputMediaPhoto(
+                                media=f,
+                                caption=f"{prefix}【{label}】IP 质量检测报告\n{note}",
+                            ))
+                        await bot.send_media_group(chat_id=cid, media=media)
+                    finally:
+                        for f in files:
+                            try:
+                                f.close()
+                            except Exception:
+                                pass
 
-        await _send_to_all(bot, chat_ids, _send_group)
+                await _send_to_all(bot, chat_ids, _send_group)
+
+        await _send_to_all(
+            bot, chat_ids,
+            lambda cid: bot.send_message(chat_id=cid, text=text, reply_markup=brief_keyboard()),
+        )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
