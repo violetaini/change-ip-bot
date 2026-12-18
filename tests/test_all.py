@@ -1497,7 +1497,6 @@ class TestStreamCheckDualStack(unittest.TestCase):
         self.assertIn("🇭🇰 香港平台", summary)
         for expected in (
             "✅ Viu.com · HK",
-            "⚠️ Now E · 检测失败",
             "✅ Viu.TV",
             "✅ MyTVSuper",
             "✅ HOY TV",
@@ -1505,6 +1504,8 @@ class TestStreamCheckDualStack(unittest.TestCase):
             "✅ NBA TV",
         ):
             self.assertIn(expected, summary)
+        # Now E shut down in 2025; its always-Failed line is hidden.
+        self.assertNotIn("Now E", summary)
         # Upstream stderr noise must not leak into the summary.
         self.assertNotIn("jq", summary)
         self.assertNotIn("parse error", summary)

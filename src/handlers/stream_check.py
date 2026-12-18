@@ -222,6 +222,12 @@ def split_sections_by_ip_version(lines: list[str]) -> dict[str, dict]:
 BLOCK_HEADER_RE = re.compile(r"^={3,}\[\s*(.+?)\s*\]={3,}$")
 SUB_BLOCK_HEADER_RE = re.compile(r"^-{2,}\s*([A-Za-z][A-Za-z ]*?)\s*-{2,}$")
 
+# Services that no longer exist; the upstream script still tests them and
+# always reports Failed. Now E shut down on 2025-08-14 and merged into
+# Now TV -- webtvapi.nowe.com's origin is dead (CloudFront/ALB 503), so the
+# check can never succeed again.
+DEFUNCT_SERVICES = {"now e"}
+
 # Lines that look like "Name: value" but are script banner/metadata, not services.
 NON_SERVICE_NAME_KEYWORDS = (
     "您的网络为",
@@ -294,6 +300,8 @@ def parse_result_blocks(lines: list[str]) -> list[tuple[str, list[tuple[str, str
         if not name or not result or len(name) > 60 or "=" in name:
             continue
         if any(keyword in name.lower() for keyword in NON_SERVICE_NAME_KEYWORDS):
+            continue
+        if name.lower() in DEFUNCT_SERVICES:
             continue
         if name.lower() == "jq" or result.lower().startswith("parse error"):
             continue
