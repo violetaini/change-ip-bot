@@ -3498,6 +3498,47 @@ class TestSecurityHardening(unittest.TestCase):
                             self.assertEqual(kwargs.get("cwd"), "/tmp")
 
 
+class TestDailyBrief(unittest.TestCase):
+    def test_parse_brief_time(self):
+        from handlers.daily_brief import parse_brief_time
+        t = parse_brief_time("09:30")
+        self.assertEqual((t.hour, t.minute), (9, 30))
+        with self.assertRaises(ValueError):
+            parse_brief_time("25:00")
+        with self.assertRaises(ValueError):
+            parse_brief_time("abc")
+
+    def test_admin_chat_ids_dedupes(self):
+        from config import config
+        from handlers.daily_brief import admin_chat_ids
+        old_super = config.get("telegram_super_admin_user_ids")
+        old_admin = config.get("telegram_admin_user_ids")
+        try:
+            config["telegram_super_admin_user_ids"] = "111,222"
+            config["telegram_admin_user_ids"] = "222,333"
+            self.assertEqual(admin_chat_ids(), [111, 222, 333])
+        finally:
+            config["telegram_super_admin_user_ids"] = old_super
+            config["telegram_admin_user_ids"] = old_admin
+
+    def test_brief_commands_admin_only_in_menu(self):
+        from bot import VPSChangeIPBot
+        bot = VPSChangeIPBot()
+        super_cmds, normal_cmds, public_cmds = bot.get_scoped_commands()
+        for cmds in (super_cmds, normal_cmds):
+            names = {c.command for c in cmds}
+            self.assertTrue({"brief", "brief_on", "brief_off", "brief_time"} <= names)
+        public_names = {c.command for c in public_cmds}
+        self.assertFalse({"brief", "brief_on", "brief_off", "brief_time"} & public_names)
+
+    def test_brief_header(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from handlers.daily_brief import brief_header
+        now = datetime(2026, 12, 18, 8, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        self.assertEqual(brief_header(now=now), "📰 每日简报 · 12月18日 周五 08:00")
+
+
 if __name__ == "__main__":
     unittest.main()
 

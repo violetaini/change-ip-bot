@@ -72,6 +72,8 @@ DEFAULT_CONFIG = {
     "stream_check_auto_detect": True,
     "stream_check_api": "https://api.ip.sb/geoip?callback=getgeoip",
     "stream_check_api_timeout": 3,
+    "daily_brief_enabled": True,
+    "daily_brief_time": "08:00",
     "remote_ssh_enabled": False,
     "remote_ssh_host": "",
     "remote_ssh_port": 22,
@@ -156,6 +158,7 @@ def load_config() -> Dict[str, Any]:
     config["huawei_dns_enabled"] = _to_bool(config.get("huawei_dns_enabled"))
     config["ip_quality_enabled"] = _to_bool(config.get("ip_quality_enabled"))
     config["stream_check_enabled"] = _to_bool(config.get("stream_check_enabled"))
+    config["daily_brief_enabled"] = _to_bool(config.get("daily_brief_enabled", True))
     config["_loaded_from"] = used_path
 
     # 防投毒：自动将浮动分支/第三方短域平滑迁移至锁死 Commit SHA

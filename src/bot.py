@@ -44,6 +44,12 @@ from utils.user_cache import (
     parse_and_resolve_user_id,
     record_known_user,
 )
+from handlers.daily_brief import (
+    admin_chat_ids,
+    brief_enabled,
+    generate_and_send_brief,
+    parse_brief_time,
+)
 from handlers.ip_change import change_ip_handler
 from handlers.ip_check import check_ip_status, do_check_single_server
 from handlers.ip_quality import (
@@ -93,6 +99,7 @@ from utils.redact import redact_text
 
 
 AUTO_CHANGE_JOB_NAME = "auto_change_ip_job"
+DAILY_BRIEF_JOB_NAME = "daily_brief_job"
 BEIJING_TZ = ZoneInfo("Asia/Shanghai")
 INVISIBLE_MESSAGE_TEXT = "\u2063"
 
@@ -127,6 +134,10 @@ BOT_COMMANDS = [
     BotCommand("quality", "检测IP质量并发送JPG报告"),
     BotCommand("stream", "检测流媒体解锁并发送简报"),
     BotCommand("set_stream_region", "设置流媒体检测固定区域或恢复自动探测"),
+    BotCommand("brief", "立即生成每日简报(管理员)"),
+    BotCommand("brief_on", "开启每日简报推送(管理员)"),
+    BotCommand("brief_off", "关闭每日简报推送(管理员)"),
+    BotCommand("brief_time", "设置每日简报推送时间(管理员)"),
     BotCommand("ping", "测试网络延迟(支持IPv4/IPv6)"),
     BotCommand("speedtest", "测试网络速度"),
 ]
@@ -318,6 +329,7 @@ def build_main_menu_keyboard(role: str) -> InlineKeyboardMarkup:
     if is_multi_server_mode():
         row3.append(InlineKeyboardButton("🖥️ 节点看板", callback_data="main_menu:servers"))
     row3.append(InlineKeyboardButton("📍 流媒体区域设置", callback_data="main_menu:stream_region"))
+    row3.append(InlineKeyboardButton("📰 每日简报", callback_data="main_menu:brief_settings"))
     keyboard.append(row3)
 
     # Row 4: 管理员运维
@@ -425,6 +437,9 @@ class VPSChangeIPBot:
             "/admins - 查询管理员列表与当前权限角色",
             "/health - 检查机器人及节点运行状态",
             "/auto_status - 查看自动换IP定时状态",
+            "/brief - 立即生成每日简报（IP质量图片+流媒体简报）",
+            "/brief_on / /brief_off - 开启/关闭每日简报推送",
+            "/brief_time HH:MM - 设置每日简报推送时间",
         ]
         if role == "super_admin":
             admin_ops.extend([
@@ -500,6 +515,16 @@ class VPSChangeIPBot:
             await self.admins_handler(update, context)
         elif action == "auto_status":
             await self.auto_status(update, context)
+        elif action == "brief_settings":
+            await self.brief_settings(update, context)
+        elif action == "brief_on":
+            await self.brief_on(update, context)
+            await self.brief_settings(update, context)
+        elif action == "brief_off":
+            await self.brief_off(update, context)
+            await self.brief_settings(update, context)
+        elif action == "brief_now":
+            await self.brief_now(update, context)
         elif action == "auto_start":
             await self.auto_start(update, context)
             if query:
@@ -1075,6 +1100,168 @@ class VPSChangeIPBot:
             await update.message.reply_text(f"已设置自动换IP时间为每天北京时间 {new_time}，定时任务已重新注册。")
         else:
             await update.message.reply_text(f"已设置自动换IP时间为每天北京时间 {new_time}。当前自动换IP未启用。")
+
+    # ── 每日简报（管理员专用：命令菜单仅管理员可见，推送仅管理员私聊）──
+    def get_daily_brief_jobs(self):
+        if not self.app or not self.app.job_queue:
+            return []
+        return [
+            job for job in self.app.job_queue.jobs()
+            if job.name and job.name.startswith(DAILY_BRIEF_JOB_NAME)
+        ]
+
+    def schedule_daily_brief_job(self) -> bool:
+        if not self.app or not self.app.job_queue:
+            logger.warning("JobQueue 不可用，无法注册每日简报任务")
+            return False
+        try:
+            run_time = parse_brief_time()
+        except ValueError as e:
+            logger.warning(str(e))
+            return False
+        self.cancel_daily_brief_jobs()
+        for server in get_servers():
+            sid = server.get("id", "default")
+            self.app.job_queue.run_daily(
+                self.daily_brief_job,
+                time=run_time,
+                name=f"{DAILY_BRIEF_JOB_NAME}_{sid}",
+                data={"server_id": sid},
+            )
+        logger.info(f"每日简报任务已注册，每天北京时间 {run_time.strftime('%H:%M')} 推送给管理员")
+        return True
+
+    def cancel_daily_brief_jobs(self) -> int:
+        jobs = self.get_daily_brief_jobs()
+        for job in jobs:
+            job.schedule_removal()
+        return len(jobs)
+
+    async def daily_brief_job(self, context: ContextTypes.DEFAULT_TYPE):
+        if not brief_enabled():
+            return
+        job_data = context.job.data if context.job and isinstance(context.job.data, dict) else {}
+        server_cfg = get_server_config(job_data.get("server_id"))
+        chat_ids = admin_chat_ids()
+        logger.info(f"开始生成每日简报，接收管理员 {len(chat_ids)} 人")
+        await generate_and_send_brief(context.bot, chat_ids, server_cfg=server_cfg)
+
+    async def brief_settings(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await check_user_permission(update):
+            return
+        enabled = brief_enabled()
+        brief_time = str(config.get("daily_brief_time", "08:00")).strip()
+        jobs = self.get_daily_brief_jobs()
+        lines = [
+            "📰 每日简报设置",
+            "",
+            f"推送状态: {'已开启' if enabled else '已关闭'}",
+            f"推送时间: 每天北京时间 {brief_time}",
+            f"定时任务: {'运行中 (' + str(len(jobs)) + ' 个任务)' if jobs else '未注册'}",
+            f"接收范围: 管理员私聊（共 {len(admin_chat_ids())} 人）",
+            "内容: IP 质量图片报告 + 流媒体解锁简报",
+            "",
+            "改时间: /brief_time HH:MM，例如 /brief_time 09:30",
+        ]
+        buttons = [
+            [InlineKeyboardButton("📰 立即生成简报", callback_data="main_menu:brief_now")],
+        ]
+        if enabled:
+            buttons.append([InlineKeyboardButton("⏹️ 关闭每日推送", callback_data="main_menu:brief_off")])
+        else:
+            buttons.append([InlineKeyboardButton("▶️ 开启每日推送", callback_data="main_menu:brief_on")])
+        buttons.append([
+            InlineKeyboardButton("🔄 刷新状态", callback_data="main_menu:brief_settings"),
+            BACK_TO_MENU_BTN,
+        ])
+        await send_or_edit_message(update, "\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
+
+    async def brief_now(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await check_user_permission(update):
+            return
+        server_cfg, _is_all, prompt_shown = await resolve_target_server(update, context, "brief", allow_all=False)
+        if prompt_shown:
+            return
+        msg = get_effective_msg(update)
+        user_id = update.effective_user.id if update.effective_user else None
+        if not msg or not user_id:
+            return
+        query = getattr(update, "callback_query", None)
+        status = "📰 正在生成简报（IP 质量约 1~3 分钟 + 流媒体约 15~35 秒），完成后发送到这里..."
+        if query and query.message:
+            try:
+                await query.edit_message_text(status)
+            except Exception:
+                await msg.reply_text(status)
+        else:
+            await msg.reply_text(status)
+        # 手动生成只发给发起的管理员本人
+        await generate_and_send_brief(context.bot, [int(user_id)], server_cfg=server_cfg)
+
+    async def brief_on(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await check_user_permission(update):
+            return
+        msg = get_effective_msg(update)
+        query = getattr(update, "callback_query", None)
+        try:
+            config["daily_brief_enabled"] = True
+            persist_config_value("daily_brief_enabled", True)
+            scheduled = self.schedule_daily_brief_job()
+        except Exception as e:
+            logger.exception(f"开启每日简报失败: {e}")
+            if not query and msg:
+                await msg.reply_text(f"开启每日简报失败：{redact_text(str(e))}")
+            return
+        if not query and msg:
+            brief_time = str(config.get("daily_brief_time", "08:00")).strip()
+            if scheduled:
+                await msg.reply_text(f"已开启每日简报，每天北京时间 {brief_time} 推送给管理员。")
+            else:
+                await msg.reply_text("已写入开启配置，但未成功注册定时任务（请检查 JobQueue 或时间配置）。")
+
+    async def brief_off(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await check_user_permission(update):
+            return
+        msg = get_effective_msg(update)
+        query = getattr(update, "callback_query", None)
+        try:
+            config["daily_brief_enabled"] = False
+            persist_config_value("daily_brief_enabled", False)
+            self.cancel_daily_brief_jobs()
+        except Exception as e:
+            logger.exception(f"关闭每日简报失败: {e}")
+            if not query and msg:
+                await msg.reply_text(f"关闭每日简报失败：{redact_text(str(e))}")
+            return
+        if not query and msg:
+            await msg.reply_text("已关闭每日简报推送。")
+
+    async def brief_time(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await check_user_permission(update):
+            return
+        msg = get_effective_msg(update)
+        if not context.args:
+            if msg:
+                await msg.reply_text("用法: /brief_time HH:MM，例如 /brief_time 09:30")
+            return
+        new_time = context.args[0].strip()
+        old_time = config.get("daily_brief_time", "08:00")
+        try:
+            parse_brief_time(new_time)
+            config["daily_brief_time"] = new_time
+            persist_config_value("daily_brief_time", f'"{new_time}"')
+            scheduled = self.schedule_daily_brief_job() if brief_enabled() else False
+        except Exception as e:
+            config["daily_brief_time"] = old_time
+            logger.exception(f"设置每日简报时间失败: {e}")
+            if msg:
+                await msg.reply_text(f"设置每日简报时间失败：{redact_text(str(e))}")
+            return
+        if msg:
+            if scheduled:
+                await msg.reply_text(f"已设置每日简报时间为每天北京时间 {new_time}，定时任务已重新注册。")
+            else:
+                await msg.reply_text(f"已设置每日简报时间为每天北京时间 {new_time}。当前每日简报未开启。")
 
     async def admins_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await check_user_permission(update):
@@ -2664,6 +2851,11 @@ class VPSChangeIPBot:
                 name="pending_notification_job",
             )
 
+        if brief_enabled():
+            self.schedule_daily_brief_job()
+        else:
+            logger.info("每日简报未启用")
+
         if not config.get("auto_change_enabled"):
             logger.info("自动换IP未启用")
             return
@@ -2724,6 +2916,10 @@ class VPSChangeIPBot:
         self.app.add_handler(CommandHandler("stream", stream_check_handler))
         self.app.add_handler(CommandHandler("set_stream_region", set_stream_region_handler))
         self.app.add_handler(CommandHandler("setstream", set_stream_region_handler))
+        self.app.add_handler(CommandHandler("brief", self.brief_now))
+        self.app.add_handler(CommandHandler("brief_on", self.brief_on))
+        self.app.add_handler(CommandHandler("brief_off", self.brief_off))
+        self.app.add_handler(CommandHandler("brief_time", self.brief_time))
         self.app.add_handler(CommandHandler("ping", ping_handler))
         self.app.add_handler(CommandHandler("speedtest", speedtest_handler))
         self.app.add_handler(CallbackQueryHandler(self.main_menu_callback, pattern="^main_menu:"))
