@@ -386,11 +386,17 @@ def _format_result_blocks(blocks: list[tuple[str, list[tuple[str, str]]]], limit
     for title, results in blocks:
         if shown >= limit:
             break
+        # Hide services that do not offer service here (❌ No/Unsupport,
+        # e.g. Dazn/HotStar in Hong Kong); the per-stack ❌ count in the
+        # header still shows how many were not unlocked.
+        visible = [(n, r) for n, r in results if _compact_result(n, r)[0] != "❌"]
+        if not visible:
+            continue
         if rendered:
             rendered.append("")
         if title:
             rendered.append(BLOCK_TITLE_LABELS.get(title.strip().lower(), f"📌 {title}"))
-        for name, result in results:
+        for name, result in visible:
             if shown >= limit:
                 break
             rendered.append(_format_service_line(name, result))

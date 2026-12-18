@@ -1506,6 +1506,9 @@ class TestStreamCheckDualStack(unittest.TestCase):
             self.assertIn(expected, summary)
         # Now E shut down in 2025; its always-Failed line is hidden.
         self.assertNotIn("Now E", summary)
+        # Not-offered services (❌) are hidden, count stays in the header.
+        self.assertNotIn("HBO Max", summary)
+        self.assertIn("❌ 1", summary)
         # Upstream stderr noise must not leak into the summary.
         self.assertNotIn("jq", summary)
         self.assertNotIn("parse error", summary)
