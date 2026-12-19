@@ -1,3 +1,4 @@
+import base64
 import os
 import re
 import yaml
@@ -6,17 +7,57 @@ from typing import Any, Dict, Optional
 PINNED_QUALITY_COMMIT = "a859d1aceac4142ddea5fa0b65574bc17af4c732"
 PINNED_STREAM_COMMIT = "ef841d0a2910a44a6ca565e3a03de0f2282d83b3"
 
-# 上游 Reddit 检测请求内部接口 /svc/shreddit/reddit-chat，curl 指纹会被反爬 403 误判为屏蔽；
-# 改测首页（浏览器可正常访问即解锁），地区取不到时不显示空括号；
-# 首页任一次请求成功都算解锁，不用上游的“受约束”分级。
-_QUALITY_SED_PATCH = (
-    "sed -e 's|https://www.reddit.com/svc/shreddit/reddit-chat|https://www.reddit.com/|g' "
-    '-e \'s|reddit\\[uregion\\]="  \\[\\$region\\]   "|reddit[uregion]="${region:+  [$region]   }"|g\' '
-    "-e 's|reddit\\[ustatus\\]=\"${smedia\\[limited\\]}\"|reddit[ustatus]=\"${smedia[yes]}\"|g'"
+# 对上游 IPQuality 脚本的本地修正（下载后经 python3 打补丁再执行）：
+# 1. Reddit：上游测内部接口 /svc/shreddit/reddit-chat，curl 指纹会被反爬 403 误判屏蔽；
+#    改测首页，任一次成功即解锁，地区取不到时不显示空括号。
+# 2. Netflix 原生/DNS 判定：上游数 DNS 记录条数（<=2 判 DNS）会浮动误判；
+#    改为解析 www.netflix.com 最终 IP 并查 ASN，属于奈飞自有 ASN（AS2906/AS40027）
+#    才算原生，查不到时默认原生不误判。
+# 3. 流媒体表格下增加一行 YouTube CDN 节点（report_mapping 解析机场代码）。
+_QUALITY_PATCH = r'''
+import sys
+s = sys.stdin.read()
+s = s.replace(
+    "https://www.reddit.com/svc/shreddit/reddit-chat",
+    "https://www.reddit.com/",
 )
+s = s.replace(
+    'reddit[uregion]="  [$region]   "',
+    'reddit[uregion]="${region:+  [$region]   }"',
+)
+s = s.replace(
+    'reddit[ustatus]="${smedia[limited]}"',
+    'reddit[ustatus]="${smedia[yes]}"',
+)
+s = s.replace(
+    'local result2=$(Check_DNS_2 "www.netflix.com")',
+    'local result2=$(nf_ip=$(dig +short www.netflix.com A | grep -E "^[0-9.]+$" | head -n 1); '
+    'nf_asn=$(curl -s -m 5 "https://ipinfo.io/$nf_ip/org"); '
+    'case "$nf_asn" in AS2906*|AS40027*|"") echo 1;; *) echo 0;; esac)',
+)
+s = s.replace(
+    "youtube=()\n",
+    "youtube=()\n"
+    'youtube[cdnnode]=$(curl -$1 -s -m 10 https://redirector.googlevideo.com/report_mapping '
+    '| sed -n "s/.*=> \\([a-z0-9-]*\\).*/\\1/p" | head -n 1)\n'
+    'youtube[cdn]=$(echo "${youtube[cdnnode]}" '
+    '| sed -E "s/^[a-z]{2}([a-z]{3})[a-z](-.*)?$/\\1/; s/^([a-z]{3})[0-9].*/\\1/" | tr a-z A-Z)\n',
+    1,
+)
+s = s.replace(
+    'echo -ne "\\r$Font_Cyan${smedia[type]}${tiktok[utype]}${disney[utype]}${netflix[utype]}'
+    '${youtube[utype]}${amazon[utype]}${reddit[utype]}${chatgpt[utype]}$Font_Suffix\\n"\n}',
+    'echo -ne "\\r$Font_Cyan${smedia[type]}${tiktok[utype]}${disney[utype]}${netflix[utype]}'
+    '${youtube[utype]}${amazon[utype]}${reddit[utype]}${chatgpt[utype]}$Font_Suffix\\n"\n'
+    '[[ -n ${youtube[cdn]} ]] && echo -ne "\\r$Font_Cyan YouTube CDN：$Font_Green${youtube[cdn]}'
+    '$Font_Suffix（节点 ${youtube[cdnnode]}）\\n"\n}',
+)
+sys.stdout.write(s)
+'''
+_QUALITY_PATCH_B64 = base64.b64encode(_QUALITY_PATCH.encode()).decode()
 DEFAULT_QUALITY_CMD = (
     f"bash <(curl -sL https://raw.githubusercontent.com/xykt/IPQuality/{PINNED_QUALITY_COMMIT}/ip.sh"
-    f" | {_QUALITY_SED_PATCH}) -y"
+    f" | python3 -c \"import base64,sys;exec(base64.b64decode('{_QUALITY_PATCH_B64}'))\") -y"
 )
 DEFAULT_STREAM_CMD = f"bash <(curl -L -s https://raw.githubusercontent.com/1-stream/RegionRestrictionCheck/{PINNED_STREAM_COMMIT}/check.sh)"
 
@@ -103,11 +144,13 @@ def sanitize_command_sources(cfg: Dict[str, Any]) -> None:
         "IP.Check.Place" in q_cmd
         or "xykt/IPQuality/main/ip.sh" in q_cmd
         or "xykt/IPQuality/master/ip.sh" in q_cmd
-        # 旧版默认命令（锁旧 commit、无 Reddit 修正）平滑升级到当前默认
+        # 旧版默认命令（锁旧 commit、无本地修正）平滑升级到当前默认
         or re.fullmatch(
             r"bash <\(curl -sL https://raw\.githubusercontent\.com/xykt/IPQuality/[0-9a-f]{40}/ip\.sh\) -y",
             q_cmd,
         )
+        # 上一版默认命令（sed 版 Reddit 修正）同样升级
+        or ("xykt/IPQuality/" in q_cmd and "shreddit" in q_cmd)
     ):
         cfg["ip_quality_cmd"] = DEFAULT_QUALITY_CMD
 

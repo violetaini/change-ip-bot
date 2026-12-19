@@ -3453,10 +3453,33 @@ class TestSecurityHardening(unittest.TestCase):
         cfg = {"ip_quality_cmd": "bash <(curl -sL https://raw.githubusercontent.com/xykt/IPQuality/87397e2c3196ec796f5477c83343c2354df601ea/ip.sh) -y"}
         sanitize_command_sources(cfg)
         self.assertEqual(cfg["ip_quality_cmd"], DEFAULT_QUALITY_CMD)
-        self.assertIn("reddit.com/", cfg["ip_quality_cmd"])
+        self.assertIn("python3", cfg["ip_quality_cmd"])
+        sed_cfg = {"ip_quality_cmd": "bash <(curl -sL https://raw.githubusercontent.com/xykt/IPQuality/a859d1aceac4142ddea5fa0b65574bc17af4c732/ip.sh | sed -e 's|https://www.reddit.com/svc/shreddit/reddit-chat|https://www.reddit.com/|g') -y"}
+        sanitize_command_sources(sed_cfg)
+        self.assertEqual(sed_cfg["ip_quality_cmd"], DEFAULT_QUALITY_CMD)
         custom = {"ip_quality_cmd": "my-custom-quality-cmd"}
         sanitize_command_sources(custom)
         self.assertEqual(custom["ip_quality_cmd"], "my-custom-quality-cmd")
+
+    def test_quality_patch_fixes_reddit_netflix_and_adds_ytcdn(self):
+        import subprocess, sys
+        from config import _QUALITY_PATCH
+        fixture = (
+            'resp=$(curl "https://www.reddit.com/svc/shreddit/reddit-chat")\n'
+            'reddit[uregion]="  [$region]   "\n'
+            'reddit[ustatus]="${smedia[limited]}"\n'
+            'local result2=$(Check_DNS_2 "www.netflix.com")\n'
+            'youtube=()\n'
+            'echo -ne "\\r$Font_Cyan${smedia[type]}${tiktok[utype]}${disney[utype]}${netflix[utype]}'
+            '${youtube[utype]}${amazon[utype]}${reddit[utype]}${chatgpt[utype]}$Font_Suffix\\n"\n}\n'
+        )
+        out = subprocess.run([sys.executable, "-c", _QUALITY_PATCH], input=fixture,
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("shreddit", out.stdout)
+        self.assertIn("AS40027", out.stdout)
+        self.assertIn("youtube[cdnnode]", out.stdout)
+        self.assertIn("YouTube CDN：", out.stdout)
 
     def test_run_quality_and_stream_commands_clean_env(self):
         from handlers.ip_quality import run_quality_command
