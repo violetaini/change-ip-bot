@@ -49,7 +49,7 @@ s = s.replace(
     '${youtube[utype]}${amazon[utype]}${reddit[utype]}${chatgpt[utype]}$Font_Suffix\\n"\n}',
     'echo -ne "\\r$Font_Cyan${smedia[type]}${tiktok[utype]}${disney[utype]}${netflix[utype]}'
     '${youtube[utype]}${amazon[utype]}${reddit[utype]}${chatgpt[utype]}$Font_Suffix\\n"\n'
-    '[[ -n ${youtube[cdn]} ]] && echo -ne "\\r$Font_Cyan YouTube CDN：$Font_Green${youtube[cdn]}'
+    '[[ -n ${youtube[cdn]} ]] && echo -ne "\\r${Font_Cyan}YouTube CDN：$Font_Green${youtube[cdn]}'
     '$Font_Suffix（节点 ${youtube[cdnnode]}）\\n"\n}',
 )
 sys.stdout.write(s)
@@ -151,6 +151,8 @@ def sanitize_command_sources(cfg: Dict[str, Any]) -> None:
         )
         # 上一版默认命令（sed 版 Reddit 修正）同样升级
         or ("xykt/IPQuality/" in q_cmd and "shreddit" in q_cmd)
+        # 旧版 python 补丁默认命令（补丁内容已更新）升级到当前默认
+        or ("xykt/IPQuality/" in q_cmd and "base64.b64decode" in q_cmd and q_cmd != DEFAULT_QUALITY_CMD)
     ):
         cfg["ip_quality_cmd"] = DEFAULT_QUALITY_CMD
 
