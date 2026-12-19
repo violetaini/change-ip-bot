@@ -1,11 +1,23 @@
 import os
+import re
 import yaml
 from typing import Any, Dict, Optional
 
-PINNED_QUALITY_COMMIT = "87397e2c3196ec796f5477c83343c2354df601ea"
+PINNED_QUALITY_COMMIT = "a859d1aceac4142ddea5fa0b65574bc17af4c732"
 PINNED_STREAM_COMMIT = "ef841d0a2910a44a6ca565e3a03de0f2282d83b3"
 
-DEFAULT_QUALITY_CMD = f"bash <(curl -sL https://raw.githubusercontent.com/xykt/IPQuality/{PINNED_QUALITY_COMMIT}/ip.sh) -y"
+# 上游 Reddit 检测请求内部接口 /svc/shreddit/reddit-chat，curl 指纹会被反爬 403 误判为屏蔽；
+# 改测首页（浏览器可正常访问即解锁），地区取不到时不显示空括号；
+# 首页任一次请求成功都算解锁，不用上游的“受约束”分级。
+_QUALITY_SED_PATCH = (
+    "sed -e 's|https://www.reddit.com/svc/shreddit/reddit-chat|https://www.reddit.com/|g' "
+    '-e \'s|reddit\\[uregion\\]="  \\[\\$region\\]   "|reddit[uregion]="${region:+  [$region]   }"|g\' '
+    "-e 's|reddit\\[ustatus\\]=\"${smedia\\[limited\\]}\"|reddit[ustatus]=\"${smedia[yes]}\"|g'"
+)
+DEFAULT_QUALITY_CMD = (
+    f"bash <(curl -sL https://raw.githubusercontent.com/xykt/IPQuality/{PINNED_QUALITY_COMMIT}/ip.sh"
+    f" | {_QUALITY_SED_PATCH}) -y"
+)
 DEFAULT_STREAM_CMD = f"bash <(curl -L -s https://raw.githubusercontent.com/1-stream/RegionRestrictionCheck/{PINNED_STREAM_COMMIT}/check.sh)"
 
 DEFAULT_CONFIG = {
@@ -87,7 +99,16 @@ DEFAULT_CONFIG = {
 def sanitize_command_sources(cfg: Dict[str, Any]) -> None:
     """自动将旧的易遭投毒/漂移的外部脚本源平滑迁移为锁死 Commit SHA 的官方不可变源"""
     q_cmd = str(cfg.get("ip_quality_cmd") or "").strip()
-    if "IP.Check.Place" in q_cmd or "xykt/IPQuality/main/ip.sh" in q_cmd or "xykt/IPQuality/master/ip.sh" in q_cmd:
+    if (
+        "IP.Check.Place" in q_cmd
+        or "xykt/IPQuality/main/ip.sh" in q_cmd
+        or "xykt/IPQuality/master/ip.sh" in q_cmd
+        # 旧版默认命令（锁旧 commit、无 Reddit 修正）平滑升级到当前默认
+        or re.fullmatch(
+            r"bash <\(curl -sL https://raw\.githubusercontent\.com/xykt/IPQuality/[0-9a-f]{40}/ip\.sh\) -y",
+            q_cmd,
+        )
+    ):
         cfg["ip_quality_cmd"] = DEFAULT_QUALITY_CMD
 
     s_cmd = str(cfg.get("stream_check_cmd") or "").strip()

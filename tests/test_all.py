@@ -3448,6 +3448,16 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertEqual(cfg["stream_check_cmd"], DEFAULT_STREAM_CMD)
         self.assertIn(PINNED_STREAM_COMMIT, cfg["stream_check_cmd"])
 
+    def test_sanitize_migrates_old_pinned_quality_cmd(self):
+        from config import sanitize_command_sources, DEFAULT_QUALITY_CMD
+        cfg = {"ip_quality_cmd": "bash <(curl -sL https://raw.githubusercontent.com/xykt/IPQuality/87397e2c3196ec796f5477c83343c2354df601ea/ip.sh) -y"}
+        sanitize_command_sources(cfg)
+        self.assertEqual(cfg["ip_quality_cmd"], DEFAULT_QUALITY_CMD)
+        self.assertIn("reddit.com/", cfg["ip_quality_cmd"])
+        custom = {"ip_quality_cmd": "my-custom-quality-cmd"}
+        sanitize_command_sources(custom)
+        self.assertEqual(custom["ip_quality_cmd"], "my-custom-quality-cmd")
+
     def test_run_quality_and_stream_commands_clean_env(self):
         from handlers.ip_quality import run_quality_command
         from handlers.stream_check import run_stream_command
