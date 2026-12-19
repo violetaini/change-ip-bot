@@ -159,6 +159,29 @@ def build_brief_caption(header: str, stream_text: str, failures: list[str], limi
     return caption
 
 
+
+def merge_report_images(image_paths: list[str], out_path: str) -> str:
+    """把多张 IP 质量报告图纵向拼成一张，保证简报只发一条消息。"""
+    from PIL import Image
+
+    imgs = [Image.open(path).convert("RGB") for path in image_paths]
+    width = max(img.width for img in imgs)
+    resized = []
+    for img in imgs:
+        if img.width != width:
+            img = img.resize((width, round(img.height * width / img.width)), Image.Resampling.LANCZOS)
+        resized.append(img)
+    gap = 12
+    total_height = sum(img.height for img in resized) + gap * (len(resized) - 1)
+    merged = Image.new("RGB", (width, total_height), (0, 0, 0))
+    y = 0
+    for img in resized:
+        merged.paste(img, (0, y))
+        y += img.height + gap
+    merged.save(out_path, "JPEG", quality=92)
+    return out_path
+
+
 async def generate_and_send_brief(bot, chat_ids: list[int], server_cfg=None) -> None:
     """生成一份简报并发送给指定管理员：IP质量图片 + 流媒体简报整合在一条消息内。"""
     if not chat_ids:
@@ -183,48 +206,61 @@ async def generate_and_send_brief(bot, chat_ids: list[int], server_cfg=None) -> 
             logger.exception(f"每日简报流媒体部分失败: {e}")
             stream_text = f"🎬 流媒体检测失败：{redact_text(str(e))}"
 
-        # 与 /quality 相同的呈现：图片相册 + 紧随其后的文字消息。
-        # 相册 caption 在部分客户端不显示，长简报放 caption 不可靠。
-        text = build_brief_caption(header, stream_text, failures, limit=4096)
-        prefix = f"【{cfg.get('name', cfg.get('id', 'default'))}】" if is_multi_server_mode() else ""
-
+        # 一条消息：IP 质量图（多张先纵向拼成一张）+ 简报文字作图片说明。
+        caption = build_brief_caption(header, stream_text, failures, limit=1024)
+        photo_path = None
         if images:
             if len(images) == 1:
-                label, jpg_path, note = images[0]
-
-                async def _send_single(cid):
-                    with open(jpg_path, "rb") as f:
-                        await bot.send_photo(
-                            chat_id=cid, photo=f,
-                            caption=f"{prefix}【{label}】IP 质量检测报告\n{note}",
-                        )
-
-                await _send_to_all(bot, chat_ids, _send_single)
+                photo_path = images[0][1]
             else:
-                async def _send_group(cid):
-                    files = []
-                    try:
-                        media = []
-                        for label, jpg_path, note in images:
-                            f = open(jpg_path, "rb")
-                            files.append(f)
-                            media.append(InputMediaPhoto(
-                                media=f,
-                                caption=f"{prefix}【{label}】IP 质量检测报告\n{note}",
-                            ))
-                        await bot.send_media_group(chat_id=cid, media=media)
-                    finally:
-                        for f in files:
-                            try:
-                                f.close()
-                            except Exception:
-                                pass
+                try:
+                    photo_path = await asyncio.to_thread(
+                        merge_report_images,
+                        [path for _label, path, _note in images],
+                        str(Path(tmp_dir) / "merged.jpg"),
+                    )
+                except Exception as merge_err:
+                    logger.warning(f"每日简报图片拼接失败，改发相册+文字: {merge_err}")
+                    photo_path = None
 
-                await _send_to_all(bot, chat_ids, _send_group)
+        if photo_path:
+            async def _send_photo(cid):
+                with open(photo_path, "rb") as f:
+                    await bot.send_photo(
+                        chat_id=cid, photo=f, caption=caption,
+                        reply_markup=brief_keyboard(),
+                    )
+
+            await _send_to_all(bot, chat_ids, _send_photo)
+            return
+
+        if images:
+            prefix = f"【{cfg.get('name', cfg.get('id', 'default'))}】" if is_multi_server_mode() else ""
+
+            async def _send_group(cid):
+                files = []
+                try:
+                    media = []
+                    for label, jpg_path, note in images:
+                        f = open(jpg_path, "rb")
+                        files.append(f)
+                        media.append(InputMediaPhoto(
+                            media=f,
+                            caption=f"{prefix}【{label}】IP 质量检测报告\n{note}",
+                        ))
+                    await bot.send_media_group(chat_id=cid, media=media)
+                finally:
+                    for f in files:
+                        try:
+                            f.close()
+                        except Exception:
+                            pass
+
+            await _send_to_all(bot, chat_ids, _send_group)
 
         await _send_to_all(
             bot, chat_ids,
-            lambda cid: bot.send_message(chat_id=cid, text=text, reply_markup=brief_keyboard()),
+            lambda cid: bot.send_message(chat_id=cid, text=caption, reply_markup=brief_keyboard()),
         )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

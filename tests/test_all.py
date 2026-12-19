@@ -3538,6 +3538,20 @@ class TestDailyBrief(unittest.TestCase):
         self.assertLessEqual(len(caption), 1024)
         self.assertTrue(caption.startswith("📰 每日简报"))
 
+    def test_merge_report_images_stacks_vertically(self):
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from handlers.daily_brief import merge_report_images
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, out = Path(tmp)/"a.jpg", Path(tmp)/"b.jpg", Path(tmp)/"out.jpg"
+            Image.new("RGB", (800, 600), (10, 10, 10)).save(a)
+            Image.new("RGB", (400, 300), (20, 20, 20)).save(b)
+            merge_report_images([str(a), str(b)], str(out))
+            with Image.open(out) as merged:
+                self.assertEqual(merged.width, 800)
+                self.assertEqual(merged.height, 600 + 12 + 600)
+
     def test_brief_header(self):
         from datetime import datetime
         from zoneinfo import ZoneInfo
