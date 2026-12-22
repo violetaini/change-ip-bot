@@ -14,6 +14,8 @@ PINNED_STREAM_COMMIT = "ef841d0a2910a44a6ca565e3a03de0f2282d83b3"
 #    改为解析 www.netflix.com 最终 IP 并查 ASN，属于奈飞自有 ASN（AS2906/AS40027）
 #    才算原生，查不到时默认原生不误判。
 # 3. 流媒体表格下增加一行 YouTube CDN 节点（report_mapping 解析机场代码）。
+# 4. YouTube Premium 检测只请求一次、10 秒超时，间歇性误报“失败”；
+#    第一次没判定出来时换浏览器 UA、放宽到 20 秒重试一次。
 _QUALITY_PATCH = r'''
 import sys
 s = sys.stdin.read()
@@ -51,6 +53,17 @@ s = s.replace(
     '${youtube[utype]}${amazon[utype]}${reddit[utype]}${chatgpt[utype]}$Font_Suffix\\n"\n'
     '[[ -n ${youtube[cdn]} ]] && echo -ne "\\r${Font_Cyan}YouTube CDN：$Font_Green${youtube[cdn]}'
     '$Font_Suffix（节点 ${youtube[cdnnode]}）\\n"\n}',
+)
+s = s.replace(
+    'if [[ $tmpresult == "curl"* ]];then\n'
+    'youtube[ustatus]="${smedia[bad]}"',
+    'if [[ $tmpresult == "curl"* ]] || ! grep -q "ad-free" <<<"$tmpresult";then\n'
+    'tmpresult=$(curl $CurlARG -$1 --max-time 20 -sSL -A "$UA_Browser" '
+    '-H "Accept-Language: en" "https://www.youtube.com/premium" 2>&1)\n'
+    'fi\n'
+    'if [[ $tmpresult == "curl"* ]];then\n'
+    'youtube[ustatus]="${smedia[bad]}"',
+    1,
 )
 sys.stdout.write(s)
 '''

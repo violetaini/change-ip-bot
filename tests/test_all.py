@@ -3470,6 +3470,8 @@ class TestSecurityHardening(unittest.TestCase):
             'reddit[ustatus]="${smedia[limited]}"\n'
             'local result2=$(Check_DNS_2 "www.netflix.com")\n'
             'youtube=()\n'
+            'if [[ $tmpresult == "curl"* ]];then\n'
+            'youtube[ustatus]="${smedia[bad]}"\n'
             'echo -ne "\\r$Font_Cyan${smedia[type]}${tiktok[utype]}${disney[utype]}${netflix[utype]}'
             '${youtube[utype]}${amazon[utype]}${reddit[utype]}${chatgpt[utype]}$Font_Suffix\\n"\n}\n'
         )
@@ -3480,6 +3482,7 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertIn("AS40027", out.stdout)
         self.assertIn("youtube[cdnnode]", out.stdout)
         self.assertIn("YouTube CDN：", out.stdout)
+        self.assertIn('max-time 20 -sSL -A "$UA_Browser"', out.stdout)
 
     def test_run_quality_and_stream_commands_clean_env(self):
         from handlers.ip_quality import run_quality_command
