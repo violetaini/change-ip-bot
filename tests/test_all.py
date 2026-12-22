@@ -3472,6 +3472,9 @@ class TestSecurityHardening(unittest.TestCase):
             'youtube=()\n'
             'if [[ $tmpresult == "curl"* ]];then\n'
             'youtube[ustatus]="${smedia[bad]}"\n'
+            '[[ -n ${dbip[risk]} ]]&&echo -ne "\\r${Font_Cyan}DB-IP${sscore[colon]}$Font_White$Font_B'
+            '${sscore[text1]}$Back_Green${sscore[text2]}$Back_Yellow${sscore[text3]}$Back_Red${sscore[text4]}'
+            '$Font_Suffix${dbip[risk]}\\n"\n}\n'
             'echo -ne "\\r$Font_Cyan${smedia[type]}${tiktok[utype]}${disney[utype]}${netflix[utype]}'
             '${youtube[utype]}${amazon[utype]}${reddit[utype]}${chatgpt[utype]}$Font_Suffix\\n"\n}\n'
         )
@@ -3483,6 +3486,7 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertIn("youtube[cdnnode]", out.stdout)
         self.assertIn("YouTube CDN：", out.stdout)
         self.assertIn('max-time 20 -sSL -A "$UA_Browser"', out.stdout)
+        self.assertIn("proxycheck.io", out.stdout)
 
     def test_run_quality_and_stream_commands_clean_env(self):
         from handlers.ip_quality import run_quality_command

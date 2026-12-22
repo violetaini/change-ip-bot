@@ -16,6 +16,8 @@ PINNED_STREAM_COMMIT = "ef841d0a2910a44a6ca565e3a03de0f2282d83b3"
 # 3. 流媒体表格下增加一行 YouTube CDN 节点（report_mapping 解析机场代码）。
 # 4. YouTube Premium 检测只请求一次、10 秒超时，间歇性误报“失败”；
 #    第一次没判定出来时换浏览器 UA、放宽到 20 秒重试一次。
+# 5. 风险评分上游接口 ipinfo.check.place 已对所有查询回 403，报告降级 Lite、
+#    评分只剩 DB-IP；在风险评分节补一行 ProxyCheck 风险值（免费接口，支持 IPv6）。
 _QUALITY_PATCH = r'''
 import sys
 s = sys.stdin.read()
@@ -63,6 +65,26 @@ s = s.replace(
     'fi\n'
     'if [[ $tmpresult == "curl"* ]];then\n'
     'youtube[ustatus]="${smedia[bad]}"',
+    1,
+)
+s = s.replace(
+    '[[ -n ${dbip[risk]} ]]&&echo -ne "\\r${Font_Cyan}DB-IP${sscore[colon]}$Font_White$Font_B'
+    '${sscore[text1]}$Back_Green${sscore[text2]}$Back_Yellow${sscore[text3]}$Back_Red${sscore[text4]}'
+    '$Font_Suffix${dbip[risk]}\\n"\n}',
+    '[[ -n ${dbip[risk]} ]]&&echo -ne "\\r${Font_Cyan}DB-IP${sscore[colon]}$Font_White$Font_B'
+    '${sscore[text1]}$Back_Green${sscore[text2]}$Back_Yellow${sscore[text3]}$Back_Red${sscore[text4]}'
+    '$Font_Suffix${dbip[risk]}\\n"\n'
+    'local pc_risk=$(curl -s -m 10 "https://proxycheck.io/v2/$IP?vpn=1&risk=1" '
+    '| jq -r --arg ip "$IP" \'.[$ip].risk // empty\')\n'
+    'if [[ -n $pc_risk ]];then\n'
+    'local pc_label=${sscore[low]}\n'
+    '[[ $pc_risk -ge 33 && $pc_risk -lt 66 ]]&&pc_label=${sscore[medium]}\n'
+    '[[ $pc_risk -ge 66 ]]&&pc_label=${sscore[high]}\n'
+    'sscore_text "$pc_risk" $pc_risk 33 66 100 12\n'
+    'echo -ne "\\r${Font_Cyan}ProxyCheck${sscore[colon]}$Font_White$Font_B${sscore[text1]}'
+    '$Back_Green${sscore[text2]}$Back_Yellow${sscore[text3]}$Back_Red${sscore[text4]}'
+    '$Font_Suffix$pc_label\\n"\n'
+    'fi\n}',
     1,
 )
 sys.stdout.write(s)
