@@ -20,6 +20,7 @@ PINNED_STREAM_COMMIT = "ef841d0a2910a44a6ca565e3a03de0f2282d83b3"
 # 5. 风险评分：mihomoQ 分支 v2026-12-26 已弃用 ipinfo.check.place（对脚本请求全回 403），
 #    改为直连各数据源（Scamalytics 页面、ProxyCheck、IPQuery、IPPure），
 #    本地不再补 ProxyCheck 行，跟着上游走。
+# 6. Gemini 的 HK/MO 上游标屏蔽，按用户确认改为解锁。
 _QUALITY_PATCH = r'''
 import sys
 s = sys.stdin.read()
@@ -61,6 +62,13 @@ s = s.replace(
     '-H "Accept-Language: en" -b "CONSENT=YES+cb" "https://www.youtube.com/premium" 2>&1)\n'
     'rc=$?\n'
     'fi\n',
+    1,
+)
+s = s.replace(
+    '||[[ "$cc" =~ ^(HK|MO|RU|BY|IR|KP|SY|CU)$ ]];then\n'
+    'gemini[ustatus]="${smedia[no]}"',
+    '||[[ "$cc" =~ ^(RU|BY|IR|KP|SY|CU)$ ]];then\n'
+    'gemini[ustatus]="${smedia[no]}"',
     1,
 )
 sys.stdout.write(s)

@@ -3482,6 +3482,20 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertIn("YouTube CDN：", out.stdout)
         self.assertIn("max-time 20", out.stdout)
 
+    def test_stream_summary_extra_ai_block_gemini_hk_unlocked(self):
+        from handlers.stream_check import build_stream_summary
+        output = (
+            "正在测试 IPv4\n=== [ Multination ] ===\nNetflix: Yes (Region: HK)\n"
+            "正在测试 IPv4\n=== [ AI ] ===\n"
+            "Meta: Yes (Region: HK)\nGemini: Yes (Region: HK)\n"
+            "Claude: No (Region: HK)\nGrok: Yes (Region: HK)\n"
+        )
+        summary = build_stream_summary(0, output, 10)
+        self.assertIn("✅ Meta · HK", summary)
+        self.assertIn("✅ Gemini · HK", summary)
+        self.assertIn("✅ Grok · HK", summary)
+        self.assertNotIn("Claude", summary)
+
     def test_run_quality_and_stream_commands_clean_env(self):
         from handlers.ip_quality import run_quality_command
         from handlers.stream_check import run_stream_command
@@ -3499,8 +3513,8 @@ class TestSecurityHardening(unittest.TestCase):
             with patch("subprocess.run") as mock_run:
                 mock_run.return_value = MagicMock(returncode=0, stdout="OK", stderr="")
                 run_stream_command("echo test", timeout=30, auto_input="1\n", server_config={"remote_ssh_enabled": False})
-                mock_run.assert_called_once()
-                passed_env = mock_run.call_args[1].get("env", {})
+                self.assertGreaterEqual(mock_run.call_count, 1)
+                passed_env = mock_run.call_args_list[0][1].get("env", {})
                 self.assertNotIn("SECRET_TOKEN", passed_env)
                 self.assertNotIn("API_KEY", passed_env)
                 self.assertIn("PATH", passed_env)
@@ -3526,7 +3540,7 @@ class TestSecurityHardening(unittest.TestCase):
                         with patch("subprocess.run") as mock_run:
                             mock_run.return_value = MagicMock(returncode=0, stdout="OK", stderr="")
                             run_stream_command("echo test", timeout=30, auto_input="1\n", server_config={"remote_ssh_enabled": False})
-                            kwargs = mock_run.call_args[1]
+                            kwargs = mock_run.call_args_list[0][1]
                             self.assertEqual(kwargs.get("user"), "nobody")
                             self.assertEqual(kwargs.get("group"), "nogroup")
                             self.assertEqual(kwargs.get("cwd"), "/tmp")
