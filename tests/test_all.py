@@ -3466,17 +3466,12 @@ class TestSecurityHardening(unittest.TestCase):
         from config import _QUALITY_PATCH
         fixture = (
             'resp=$(curl "https://www.reddit.com/svc/shreddit/reddit-chat")\n'
-            'reddit[uregion]="  [$region]   "\n'
-            'reddit[ustatus]="${smedia[limited]}"\n'
             'local result2=$(Check_DNS_2 "www.netflix.com")\n'
             'youtube=()\n'
-            'if [[ $tmpresult == "curl"* ]];then\n'
-            'youtube[ustatus]="${smedia[bad]}"\n'
-            '[[ -n ${dbip[risk]} ]]&&echo -ne "\\r${Font_Cyan}DB-IP${sscore[colon]}$Font_White$Font_B'
-            '${sscore[text1]}$Back_Green${sscore[text2]}$Back_Yellow${sscore[text3]}$Back_Red${sscore[text4]}'
-            '$Font_Suffix${dbip[risk]}\\n"\n}\n'
-            'echo -ne "\\r$Font_Cyan${smedia[type]}${tiktok[utype]}${disney[utype]}${netflix[utype]}'
-            '${youtube[utype]}${amazon[utype]}${reddit[utype]}${chatgpt[utype]}$Font_Suffix\\n"\n}\n'
+            'tmpresult=$(curl $CurlARG -$1 --user-agent "$UA_Browser" --max-time 10 -sSL '
+            '-H "Accept-Language: en" -b "CONSENT=YES+cb" "https://www.youtube.com/premium" 2>&1)\n'
+            'rc=$?\n'
+            '_fmt_media_row "Wiki"     "${wikipedia[ustatus]}" "${wikipedia[uregion]}" "${wikipedia[utype]}" "Reddit"  "${reddit[ustatus]}"          "${reddit[uregion]}"          "${reddit[utype]}"\n}\n'
         )
         out = subprocess.run([sys.executable, "-c", _QUALITY_PATCH], input=fixture,
                              capture_output=True, text=True)
@@ -3485,8 +3480,7 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertIn("AS40027", out.stdout)
         self.assertIn("youtube[cdnnode]", out.stdout)
         self.assertIn("YouTube CDN：", out.stdout)
-        self.assertIn('max-time 20 -sSL -A "$UA_Browser"', out.stdout)
-        self.assertIn("proxycheck.io", out.stdout)
+        self.assertIn("max-time 20", out.stdout)
 
     def test_run_quality_and_stream_commands_clean_env(self):
         from handlers.ip_quality import run_quality_command

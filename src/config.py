@@ -4,7 +4,8 @@ import re
 import yaml
 from typing import Any, Dict, Optional
 
-PINNED_QUALITY_COMMIT = "a859d1aceac4142ddea5fa0b65574bc17af4c732"
+# IPQuality 改用 ba.sh 指向的 mihomoQ 分支（风险评分直连数据源），锁定提交防上游漂移
+PINNED_QUALITY_COMMIT = "717138fe3590abc59992b2c78f8409664d80fb61"
 PINNED_STREAM_COMMIT = "ef841d0a2910a44a6ca565e3a03de0f2282d83b3"
 
 # 对上游 IPQuality 脚本的本地修正（下载后经 python3 打补丁再执行）：
@@ -16,22 +17,15 @@ PINNED_STREAM_COMMIT = "ef841d0a2910a44a6ca565e3a03de0f2282d83b3"
 # 3. 流媒体表格下增加一行 YouTube CDN 节点（report_mapping 解析机场代码）。
 # 4. YouTube Premium 检测只请求一次、10 秒超时，间歇性误报“失败”；
 #    第一次没判定出来时换浏览器 UA、放宽到 20 秒重试一次。
-# 5. 风险评分上游接口 ipinfo.check.place 已对所有查询回 403，报告降级 Lite、
-#    评分只剩 DB-IP；在风险评分节补一行 ProxyCheck 风险值（免费接口，支持 IPv6）。
+# 5. 风险评分：mihomoQ 分支 v2026-12-26 已弃用 ipinfo.check.place（对脚本请求全回 403），
+#    改为直连各数据源（Scamalytics 页面、ProxyCheck、IPQuery、IPPure），
+#    本地不再补 ProxyCheck 行，跟着上游走。
 _QUALITY_PATCH = r'''
 import sys
 s = sys.stdin.read()
 s = s.replace(
     "https://www.reddit.com/svc/shreddit/reddit-chat",
     "https://www.reddit.com/",
-)
-s = s.replace(
-    'reddit[uregion]="  [$region]   "',
-    'reddit[uregion]="${region:+  [$region]   }"',
-)
-s = s.replace(
-    'reddit[ustatus]="${smedia[limited]}"',
-    'reddit[ustatus]="${smedia[yes]}"',
 )
 s = s.replace(
     'local result2=$(Check_DNS_2 "www.netflix.com")',
@@ -49,49 +43,31 @@ s = s.replace(
     1,
 )
 s = s.replace(
-    'echo -ne "\\r$Font_Cyan${smedia[type]}${tiktok[utype]}${disney[utype]}${netflix[utype]}'
-    '${youtube[utype]}${amazon[utype]}${reddit[utype]}${chatgpt[utype]}$Font_Suffix\\n"\n}',
-    'echo -ne "\\r$Font_Cyan${smedia[type]}${tiktok[utype]}${disney[utype]}${netflix[utype]}'
-    '${youtube[utype]}${amazon[utype]}${reddit[utype]}${chatgpt[utype]}$Font_Suffix\\n"\n'
+    '_fmt_media_row "Wiki"     "${wikipedia[ustatus]}" "${wikipedia[uregion]}" "${wikipedia[utype]}" "Reddit"  "${reddit[ustatus]}"          "${reddit[uregion]}"          "${reddit[utype]}"\n}',
+    '_fmt_media_row "Wiki"     "${wikipedia[ustatus]}" "${wikipedia[uregion]}" "${wikipedia[utype]}" "Reddit"  "${reddit[ustatus]}"          "${reddit[uregion]}"          "${reddit[utype]}"\n'
     '[[ -n ${youtube[cdn]} ]] && echo -ne "\\r${Font_Cyan}YouTube CDN：$Font_Green${youtube[cdn]}'
     '$Font_Suffix（节点 ${youtube[cdnnode]}）\\n"\n}',
 )
 s = s.replace(
-    'if [[ $tmpresult == "curl"* ]];then\n'
-    'youtube[ustatus]="${smedia[bad]}"',
-    'if [[ $tmpresult == "curl"* ]] || ! grep -q "ad-free" <<<"$tmpresult";then\n'
-    'tmpresult=$(curl $CurlARG -$1 --max-time 20 -sSL -A "$UA_Browser" '
-    '-H "Accept-Language: en" "https://www.youtube.com/premium" 2>&1)\n'
-    'fi\n'
-    'if [[ $tmpresult == "curl"* ]];then\n'
-    'youtube[ustatus]="${smedia[bad]}"',
-    1,
-)
-s = s.replace(
-    '[[ -n ${dbip[risk]} ]]&&echo -ne "\\r${Font_Cyan}DB-IP${sscore[colon]}$Font_White$Font_B'
-    '${sscore[text1]}$Back_Green${sscore[text2]}$Back_Yellow${sscore[text3]}$Back_Red${sscore[text4]}'
-    '$Font_Suffix${dbip[risk]}\\n"\n}',
-    '[[ -n ${dbip[risk]} ]]&&echo -ne "\\r${Font_Cyan}DB-IP${sscore[colon]}$Font_White$Font_B'
-    '${sscore[text1]}$Back_Green${sscore[text2]}$Back_Yellow${sscore[text3]}$Back_Red${sscore[text4]}'
-    '$Font_Suffix${dbip[risk]}\\n"\n'
-    'local pc_risk=$(curl -s -m 10 "https://proxycheck.io/v2/$IP?vpn=1&risk=1" '
-    '| jq -r --arg ip "$IP" \'.[$ip].risk // empty\')\n'
-    'if [[ -n $pc_risk ]];then\n'
-    'local pc_label=${sscore[low]}\n'
-    '[[ $pc_risk -ge 33 && $pc_risk -lt 66 ]]&&pc_label=${sscore[medium]}\n'
-    '[[ $pc_risk -ge 66 ]]&&pc_label=${sscore[high]}\n'
-    'sscore_text "$pc_risk" $pc_risk 33 66 100 12\n'
-    'echo -ne "\\r${Font_Cyan}ProxyCheck${sscore[colon]}$Font_White$Font_B${sscore[text1]}'
-    '$Back_Green${sscore[text2]}$Back_Yellow${sscore[text3]}$Back_Red${sscore[text4]}'
-    '$Font_Suffix$pc_label\\n"\n'
-    'fi\n}',
+    'tmpresult=$(curl $CurlARG -$1 --user-agent "$UA_Browser" --max-time 10 -sSL '
+    '-H "Accept-Language: en" -b "CONSENT=YES+cb" "https://www.youtube.com/premium" 2>&1)\n'
+    'rc=$?\n',
+    'tmpresult=$(curl $CurlARG -$1 --user-agent "$UA_Browser" --max-time 10 -sSL '
+    '-H "Accept-Language: en" -b "CONSENT=YES+cb" "https://www.youtube.com/premium" 2>&1)\n'
+    'rc=$?\n'
+    'if [ "$rc" -ne 0 ]||[[ -z $tmpresult || $tmpresult == "curl"* ]]'
+    '|| ! grep -qE "ad-free|contentRegion|www.google.cn|Premium is not available" <<<"$tmpresult";then\n'
+    'tmpresult=$(curl $CurlARG -$1 --user-agent "$UA_Browser" --max-time 20 -sSL '
+    '-H "Accept-Language: en" -b "CONSENT=YES+cb" "https://www.youtube.com/premium" 2>&1)\n'
+    'rc=$?\n'
+    'fi\n',
     1,
 )
 sys.stdout.write(s)
 '''
 _QUALITY_PATCH_B64 = base64.b64encode(_QUALITY_PATCH.encode()).decode()
 DEFAULT_QUALITY_CMD = (
-    f"bash <(curl -sL https://raw.githubusercontent.com/xykt/IPQuality/{PINNED_QUALITY_COMMIT}/ip.sh"
+    f"bash <(curl -sL https://raw.githubusercontent.com/mihomoQ/IPQuality/{PINNED_QUALITY_COMMIT}/ip.sh"
     f" | python3 -c \"import base64,sys;exec(base64.b64decode('{_QUALITY_PATCH_B64}'))\") -y"
 )
 DEFAULT_STREAM_CMD = f"bash <(curl -L -s https://raw.githubusercontent.com/1-stream/RegionRestrictionCheck/{PINNED_STREAM_COMMIT}/check.sh)"
@@ -187,7 +163,7 @@ def sanitize_command_sources(cfg: Dict[str, Any]) -> None:
         # 上一版默认命令（sed 版 Reddit 修正）同样升级
         or ("xykt/IPQuality/" in q_cmd and "shreddit" in q_cmd)
         # 旧版 python 补丁默认命令（补丁内容已更新）升级到当前默认
-        or ("xykt/IPQuality/" in q_cmd and "base64.b64decode" in q_cmd and q_cmd != DEFAULT_QUALITY_CMD)
+        or (("xykt/IPQuality/" in q_cmd or "mihomoQ/IPQuality/" in q_cmd) and "base64.b64decode" in q_cmd and q_cmd != DEFAULT_QUALITY_CMD)
     ):
         cfg["ip_quality_cmd"] = DEFAULT_QUALITY_CMD
 
