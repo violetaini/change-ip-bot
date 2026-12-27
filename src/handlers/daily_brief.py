@@ -132,9 +132,13 @@ async def _collect_stream_brief(cfg: Dict[str, Any], server_cfg) -> str:
     auto_input = await _resolve_stream_input(cfg, server_cfg)
     cmd = str(cfg.get("stream_check_cmd") or DEFAULT_STREAM_CMD).strip()
     try:
-        timeout = max(30, min(int(cfg.get("stream_check_timeout", 1200)), 3600))
+        configured_timeout = int(cfg.get("stream_check_timeout", 1200))
     except (ValueError, TypeError):
-        timeout = 1200
+        configured_timeout = 1200
+    # 简报不能被流媒体检测拖住：正常双栈约 15~35 秒，给足余量封顶 240 秒。
+    # 超时后走已有的失败分支，IP 质量图照常发出，caption 里注明流媒体失败。
+    # 手动 /stream 不受影响，仍用配置的 stream_check_timeout。
+    timeout = max(30, min(configured_timeout, 240))
     async with get_task_lock("stream", sid):
         return_code, output, elapsed = await asyncio.to_thread(
             run_stream_command, cmd, auto_input, timeout, server_cfg
